@@ -227,3 +227,20 @@ func TestPipeline_RevealOnlyInsideFocusAndStillRedactsPatterns(t *testing.T) {
 		t.Fatalf("values outside the focus stay masked, got %+v", recalc)
 	}
 }
+
+func TestPipeline_ReportsContainerRebuild(t *testing.T) {
+	r := parseSandwich(t, "../../testdata/container-rebuild.xt", sandwichConfig(), nil)
+	if r.ContainerRebuild == nil {
+		t.Fatal("a trace containing ContainerBuilder->compile should be flagged")
+	}
+	if r.ContainerRebuild.Calls != 4 {
+		t.Errorf("calls inside the compilation = %d, want 4", r.ContainerRebuild.Calls)
+	}
+	if !strings.Contains(strings.Join(r.Warnings, "\n"), "recompiled") {
+		t.Errorf("expected a warning, got %v", r.Warnings)
+	}
+	clean := parseSandwich(t, sandwichPath, sandwichConfig(), nil)
+	if clean.ContainerRebuild != nil {
+		t.Error("no rebuild in the sandwich fixture")
+	}
+}

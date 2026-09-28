@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -47,6 +48,7 @@ var (
 	flagComposeService    string
 	flagContainerTraceDir string
 	flagRunWait           int
+	flagWarmup            string
 )
 
 func init() {
@@ -58,6 +60,8 @@ func init() {
 		"Trace directory inside the container (with --compose-service)")
 	runCmd.Flags().IntVar(&flagRunWait, "wait", 10,
 		"Seconds to wait for the trace file once the command has exited")
+	runCmd.Flags().StringVar(&flagWarmup, "warmup", "auto",
+		"Untraced warm-up before tracing: auto (bin/console cache:warmup in the env of the command, when bin/console exists), none, or a command")
 }
 
 func looksLikePHPUnit(args []string) bool {
@@ -89,6 +93,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	warmup(args)
 
 	runID := watcher.NewRunID()
 	c, err := runner.Build(runner.Spec{
@@ -137,6 +143,32 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return exitCodeError(exitCode)
 	}
 	return nil
+}
+
+func warmup(args []string) {
+	var argv []string
+	switch flagWarmup {
+	case "none", "":
+		return
+	case "auto":
+		wd, _ := os.Getwd()
+		argv = runner.SymfonyWarmup(wd, args)
+	default:
+		argv = strings.Fields(flagWarmup)
+	}
+	if len(argv) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "▶ warm-up (untraced): %s\n", strings.Join(argv, " "))
+	c := runner.Plain(context.Background(), flagComposeService, argv)
+	c.Stdout = os.Stderr
+	c.Stderr = os.Stderr
+	start := time.Now()
+	if err := c.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "⚠ warm-up failed (%v): the trace may include a container compilation\n", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "✓ warm-up done in %s\n", time.Since(start).Round(time.Millisecond))
 }
 
 func waitForRunTrace(hostDir, runID string, wait time.Duration) (string, bool) {

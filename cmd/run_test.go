@@ -28,9 +28,16 @@ exit ` + string(rune('0'+exitCode)) + `
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+var testStartDir, _ = os.Getwd()
+
+func chdirOrig(t *testing.T) string {
+	return testStartDir
+}
+
 func resetRunFlags() {
 	flagFocus, flagReveal, flagKeepRaw = nil, false, false
 	flagFormat, flagPreset, flagAppNS = "json", nil, nil
+	flagWarmup = "auto"
 }
 
 func TestRun_TracesIngestsAndDeletesRaw(t *testing.T) {
@@ -80,5 +87,44 @@ func TestIngest_DeletesRawAndKeepsMaskedArtifact(t *testing.T) {
 	}
 	if arts, _ := filepath.Glob(filepath.Join(dir, ".legacy-map", "artifacts", "*.json")); len(arts) != 1 {
 		t.Fatalf("expected one artifact, got %v", arts)
+	}
+}
+
+func TestRun_WarmsUpTheSymfonyCacheBeforeTracing(t *testing.T) {
+	resetRunFlags()
+	defer resetRunFlags()
+	project := t.TempDir()
+	os.MkdirAll(filepath.Join(project, "bin"), 0755)
+	os.WriteFile(filepath.Join(project, "bin", "console"), []byte("#!/usr/bin/env php\n<?php\n"), 0755)
+	chdir(t, project)
+
+	bin := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	fixture, _ := filepath.Abs(filepath.Join(chdirOrig(t), "..", "testdata", "vendor-sandwich.xt"))
+	script := `#!/usr/bin/env bash
+echo "$*" >> ` + logFile + `
+dir=""; name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d) case "$2" in xdebug.output_dir=*) dir="${2#*=}";; xdebug.trace_output_name=*) name="${2#*=}";; esac; shift 2;;
+    *) shift;;
+  esac
+done
+[ -n "$name" ] && cp "` + fixture + `" "$dir/$name.xt"
+exit 0
+`
+	os.WriteFile(filepath.Join(bin, "php"), []byte(script), 0755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	captureStdout(t, func() {
+		rootCmd.SetArgs([]string{"run", "--trace-dir", t.TempDir(), "--", "php", "vendor/bin/phpunit", "--filter", "X"})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	})
+	data, _ := os.ReadFile(logFile)
+	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(calls) != 2 || calls[0] != "bin/console cache:warmup --env=test" || !strings.Contains(calls[1], "xdebug.mode=trace") {
+		t.Fatalf("expected an untraced cache:warmup --env=test then the traced run, got %q", calls)
 	}
 }

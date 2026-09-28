@@ -38,21 +38,22 @@ type CallNode struct {
 
 // TraceResult is the top-level output for a parsed and filtered trace.
 type TraceResult struct {
-	SchemaVersion int           `json:"schema_version"`
-	Scenario      string        `json:"scenario,omitempty"`
-	Timestamp     string        `json:"timestamp"`
-	TraceFile     string        `json:"trace_file"`
-	RunID         string        `json:"run_id,omitempty"`
-	HTTPMethod    string        `json:"http_method,omitempty"`
-	URI           string        `json:"uri,omitempty"`
-	TotalCalls    int           `json:"total_calls_raw"`
-	FilteredCalls int           `json:"total_calls_filtered"`
-	DurationMs    float64       `json:"duration_ms"`
-	Incomplete    bool          `json:"incomplete,omitempty"`
-	Warnings      []string      `json:"warnings,omitempty"`
-	FilterReport  *FilterReport `json:"filter_report,omitempty"`
-	CallTree      *CallNode     `json:"call_tree"`
-	ServicesUsed  []ServiceInfo `json:"services_involved"`
+	SchemaVersion    int           `json:"schema_version"`
+	Scenario         string        `json:"scenario,omitempty"`
+	Timestamp        string        `json:"timestamp"`
+	TraceFile        string        `json:"trace_file"`
+	RunID            string        `json:"run_id,omitempty"`
+	HTTPMethod       string        `json:"http_method,omitempty"`
+	URI              string        `json:"uri,omitempty"`
+	TotalCalls       int           `json:"total_calls_raw"`
+	FilteredCalls    int           `json:"total_calls_filtered"`
+	DurationMs       float64       `json:"duration_ms"`
+	Incomplete       bool          `json:"incomplete,omitempty"`
+	ContainerRebuild *RebuildInfo  `json:"container_rebuild,omitempty"`
+	Warnings         []string      `json:"warnings,omitempty"`
+	FilterReport     *FilterReport `json:"filter_report,omitempty"`
+	CallTree         *CallNode     `json:"call_tree"`
+	ServicesUsed     []ServiceInfo `json:"services_involved"`
 }
 
 const SchemaVersion = 2

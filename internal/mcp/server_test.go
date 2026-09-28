@@ -338,3 +338,32 @@ func TestTraceCommand_FiltersPHPUnitInternals(t *testing.T) {
 		t.Fatalf("the test method should be the first node under {main}, got %+v", res.Trace.CallTree.Children)
 	}
 }
+
+func TestTriggerTrace_WarmsUpWithAnUntracedRequestFirst(t *testing.T) {
+	type seen struct {
+		method string
+		traced bool
+	}
+	var requests []seen
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		_, cookieErr := r.Cookie("XDEBUG_TRACE")
+		requests = append(requests, seen{r.Method, r.URL.Query().Get("XDEBUG_TRACE") != "" || cookieErr == nil})
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	callTool(t, handleTriggerTrace(watcher.NewStore(5), 5), ctx, map[string]any{"url": srv.URL + "/cart/7/items/2", "method": "DELETE"})
+
+	if len(requests) != 2 || requests[0].traced || requests[0].method != http.MethodHead || !requests[1].traced || requests[1].method != http.MethodDelete {
+		t.Fatalf("expected an untraced HEAD warm-up then the traced DELETE, got %+v", requests)
+	}
+
+	requests = nil
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	callTool(t, handleTriggerTrace(watcher.NewStore(5), 5), ctx2, map[string]any{"url": srv.URL + "/ping", "warmup": false})
+	if len(requests) != 1 {
+		t.Fatalf("warmup=false should send the traced request only, got %+v", requests)
+	}
+}

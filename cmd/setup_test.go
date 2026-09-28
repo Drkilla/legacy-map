@@ -1,0 +1,129 @@
+package cmd
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/drkilla/legacy-map/internal/overlay"
+)
+
+func gitProject(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	run("config", "user.email", "e2e@example.invalid")
+	run("config", "user.name", "e2e")
+	os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("services:\n  php:\n    image: dunglas/frankenphp\n"), 0644)
+	os.WriteFile(filepath.Join(dir, "compose.override.yml"), []byte("services:\n  php:\n    volumes:\n      - ./xdebug-traces:/tmp/xdebug-traces\n"), 0644)
+	os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("/vendor/\n"), 0644)
+	run("add", ".")
+	run("commit", "-qm", "init")
+	return dir
+}
+
+type dockerCall struct{ args string }
+
+func fakeDocker(t *testing.T) *[]dockerCall {
+	t.Helper()
+	var calls []dockerCall
+	orig := dockerExec
+	dockerExec = func(dir string, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, dockerCall{joined})
+		switch {
+		case strings.Contains(joined, "ps --services"):
+			return "php\nnginx\n", nil
+		case strings.Contains(joined, "php --ini"):
+			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: /usr/local/etc/php/conf.d\n", nil
+		case strings.Contains(joined, "php -r"):
+			return "debug|yes", nil
+		}
+		return "", nil
+	}
+	t.Cleanup(func() { dockerExec = orig })
+	return &calls
+}
+
+func chdir(t *testing.T, dir string) {
+	t.Helper()
+	orig, _ := os.Getwd()
+	os.Chdir(dir)
+	t.Cleanup(func() { os.Chdir(orig) })
+}
+
+func TestSetupAndTeardown_TouchNoFileOfTheProject(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
+	calls := fakeDocker(t)
+	before, _ := overlay.TakeProof(dir)
+
+	if err := runSetup(setupCmd, nil); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	during, _ := overlay.TakeProof(dir)
+	if during != before {
+		t.Fatalf("setup changed the project: before %q, during %q", before, during)
+	}
+	state, _ := overlay.StateDirFor(dir)
+	for _, f := range []string{"xdebug.ini", "compose.override.yaml", "state.json"} {
+		if _, err := os.Stat(filepath.Join(state, f)); err != nil {
+			t.Errorf("%s missing from state dir: %v", f, err)
+		}
+	}
+	up := ""
+	for _, c := range *calls {
+		if strings.Contains(c.args, "up -d") {
+			up = c.args
+		}
+	}
+	if !strings.Contains(up, "-f "+filepath.Join(dir, "compose.yaml")+" -f "+filepath.Join(dir, "compose.override.yml")+" -f "+filepath.Join(state, "compose.override.yaml")) || !strings.HasSuffix(up, "up -d php") {
+		t.Fatalf("unexpected up command %q", up)
+	}
+
+	if err := runTeardown(teardownCmd, nil); err != nil {
+		t.Fatalf("teardown: %v", err)
+	}
+	after, _ := overlay.TakeProof(dir)
+	if after != before {
+		t.Fatalf("teardown did not restore the project: before %q, after %q", before, after)
+	}
+	last := (*calls)[len(*calls)-1].args
+	if strings.Contains(last, "compose.override.yaml "+filepath.Join(state)) || strings.Contains(last, filepath.Join(state, "compose.override.yaml")) || !strings.HasSuffix(last, "up -d php") {
+		t.Fatalf("teardown should recreate the service without the overlay, got %q", last)
+	}
+	if _, err := os.Stat(filepath.Join(state, "compose.override.yaml")); !os.IsNotExist(err) {
+		t.Fatal("teardown should remove the overlay files")
+	}
+}
+
+func TestInit_TouchesNoFileOfTheProject(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
+	fakeDocker(t)
+	before, _ := overlay.TakeProof(dir)
+	flagInitDocker, flagInitTraceDir, flagInitService, flagInitSkipCheck = false, "/tmp/xdebug-traces", "", true
+	if err := runInit(initCmd, nil); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if after, _ := overlay.TakeProof(dir); after != before {
+		t.Fatalf("init changed the project: %q → %q", before, after)
+	}
+}
+
+func TestStartsWithEveryRequest(t *testing.T) {
+	for value, want := range map[string]bool{"yes": true, "1": true, "trigger": false, "default": false, "": false, "no": false} {
+		if got := startsWithEveryRequest(value); got != want {
+			t.Errorf("startsWithEveryRequest(%q) = %v, want %v", value, got, want)
+		}
+	}
+}

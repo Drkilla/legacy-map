@@ -8,6 +8,13 @@ import (
 	"github.com/drkilla/legacy-map/internal/parser"
 )
 
+const containerCompile = `Symfony\Component\DependencyInjection\ContainerBuilder->compile`
+
+type RebuildInfo struct {
+	Compilations int `json:"compilations"`
+	Calls        int `json:"calls"`
+}
+
 func ParseTraceFile(path string, cfg *filter.Config, pathPrefix string, opts *BuildOptions) (*TraceResult, error) {
 	f, err := parser.OpenTraceFile(path)
 	if err != nil {
@@ -15,7 +22,7 @@ func ParseTraceFile(path string, cfg *filter.Config, pathPrefix string, opts *Bu
 	}
 	defer f.Close()
 
-	var totalRaw, returnLines int
+	var totalRaw, returnLines, compileLevel, compilations, compileCalls int
 	var kept []parser.TraceEntry
 	keptFunctions := make(map[int]bool)
 	keeper := cfg.NewStreamKeeper()
@@ -23,6 +30,16 @@ func ParseTraceFile(path string, cfg *filter.Config, pathPrefix string, opts *Bu
 	err = parser.ParseStream(f, func(e parser.TraceEntry) error {
 		if e.IsEntry {
 			totalRaw++
+			if compileLevel > 0 && e.Level <= compileLevel {
+				compileLevel = 0
+			}
+			if compileLevel > 0 {
+				compileCalls++
+			} else if e.FunctionName == containerCompile {
+				compileLevel = e.Level
+				compilations++
+				compileCalls++
+			}
 			if keeper.Keep(e) {
 				keptFunctions[e.FunctionNr] = true
 				kept = append(kept, e)
@@ -44,6 +61,12 @@ func ParseTraceFile(path string, cfg *filter.Config, pathPrefix string, opts *Bu
 	result := BuildFromFiltered(kept, cfg, totalRaw, pathPrefix, opts)
 	result.TraceFile = path
 	applyStreamStats(result.FilterReport, keeper.Stats, returnLines)
+	if compilations > 0 {
+		result.ContainerRebuild = &RebuildInfo{Compilations: compilations, Calls: compileCalls}
+		result.Warnings = append(result.Warnings, fmt.Sprintf(
+			"the Symfony container was recompiled during this trace (%d of %d calls, %.0f%%): the trace mostly shows the compilation, not the flow; warm the cache first (bin/console cache:warmup or an untraced request, done by default by run, trace_command and trigger_trace) and trace again",
+			compileCalls, totalRaw, 100*float64(compileCalls)/float64(max(totalRaw, 1))))
+	}
 	if returnLines == 0 && (opts == nil || opts.ReturnsMode != "none") {
 		result.Warnings = append(result.Warnings, "the trace has no return values (xdebug.collect_return is off): set xdebug.collect_return=1 to see what functions returned")
 	}

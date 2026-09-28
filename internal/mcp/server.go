@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -218,6 +219,10 @@ The trace is correlated to the run through a run id, values are masked like trig
 					"type":        "integer",
 					"description": "Seconds before the command is killed (default: 300)",
 				},
+				"warmup": map[string]any{
+					"type":        "boolean",
+					"description": "Run bin/console cache:warmup (untraced, in the env of the command) first (default: true)",
+				},
 			},
 			Required: []string{"php_args"},
 		},
@@ -425,6 +430,30 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 
 		countBefore := store.Count()
 
+		userHeaders := map[string]string{}
+		if args := req.GetArguments(); args != nil {
+			if headersMap, ok := args["headers"].(map[string]any); ok {
+				for k, v := range headersMap {
+					if vs, ok := v.(string); ok {
+						userHeaders[k] = vs
+					}
+				}
+			}
+		}
+		client := &http.Client{Timeout: time.Duration(timeout) * time.Second}
+
+		if req.GetBool("warmup", true) {
+			if warm, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil); err == nil {
+				for k, v := range userHeaders {
+					warm.Header.Set(k, v)
+				}
+				if resp, err := client.Do(warm); err == nil {
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}
+
 		var bodyReader io.Reader
 		if body != "" {
 			bodyReader = strings.NewReader(body)
@@ -435,18 +464,10 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 		}
 		httpReq.AddCookie(&http.Cookie{Name: "XDEBUG_TRACE", Value: runID})
 		httpReq.Header.Set("X-Legacy-Map-Run", runID)
-
-		if args := req.GetArguments(); args != nil {
-			if headersMap, ok := args["headers"].(map[string]any); ok {
-				for k, v := range headersMap {
-					if vs, ok := v.(string); ok {
-						httpReq.Header.Set(k, vs)
-					}
-				}
-			}
+		for k, v := range userHeaders {
+			httpReq.Header.Set(k, v)
 		}
 
-		client := &http.Client{Timeout: time.Duration(timeout) * time.Second}
 		resp, err := client.Do(httpReq)
 
 		httpTimedOut := false
@@ -647,6 +668,20 @@ func handleTraceCommand(store *watcher.Store, cfg commandConfig) server.ToolHand
 			runOpts.Excludes, _ = filter.PresetExcludes("phpunit")
 		}
 		store.SetRunOptions(runID, runOpts)
+
+		workDir := cfg.workDir
+		if workDir == "" {
+			workDir, _ = os.Getwd()
+		}
+		if req.GetBool("warmup", true) {
+			if argv := runner.SymfonyWarmup(workDir, phpArgs); len(argv) > 0 {
+				warmCtx, cancelWarm := context.WithTimeout(ctx, cfg.timeout)
+				wc := runner.Plain(warmCtx, service, argv)
+				wc.Dir = workDir
+				wc.Run()
+				cancelWarm()
+			}
+		}
 
 		timeout := cfg.timeout
 		if s := req.GetInt("timeout", 0); s > 0 {

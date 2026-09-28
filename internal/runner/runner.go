@@ -56,6 +56,37 @@ func BuildContext(ctx context.Context, spec Spec) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+func Plain(ctx context.Context, service string, argv []string) *exec.Cmd {
+	if service == "" {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Env = append(os.Environ(), "XDEBUG_MODE=off")
+		return cmd
+	}
+	args := append([]string{"compose", "exec", "-T", "-e", "XDEBUG_MODE=off", service}, argv...)
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env = os.Environ()
+	return cmd
+}
+
+func SymfonyWarmup(workDir string, args []string) []string {
+	if _, err := os.Stat(filepath.Join(workDir, "bin", "console")); err != nil {
+		return nil
+	}
+	argv := []string{"php", "bin/console", "cache:warmup"}
+	for i, a := range args {
+		if strings.Contains(filepath.Base(a), "phpunit") {
+			return append(argv, "--env=test")
+		}
+		if v, ok := strings.CutPrefix(a, "--env="); ok {
+			return append(argv, "--env="+v)
+		}
+		if (a == "-e" || a == "--env") && i+1 < len(args) {
+			return append(argv, "--env="+args[i+1])
+		}
+	}
+	return argv
+}
+
 func phpArgv(spec Spec) ([]string, error) {
 	outputDir := spec.HostTraceDir
 	if spec.ComposeService != "" {
