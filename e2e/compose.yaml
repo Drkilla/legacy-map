@@ -22,8 +22,8 @@ services:
     volumes:
       - ./app:/app
       - ./docker/ini/${XDEBUG_INI:-octopus-ts2369.ini}:/usr/local/etc/php/conf.d/99-xdebug-e2e.ini:ro
-      - ./traces/classic:/tmp/xdebug-traces
-      - ./traces/classic-log:/tmp/xdebug-log
+      - ${TRACE_ROOT:-./traces}/classic:/tmp/xdebug-traces
+      - ${TRACE_ROOT:-./traces}/classic-log:/tmp/xdebug-log
 
   worker:
     <<: *php
@@ -36,5 +36,5 @@ services:
     volumes:
       - ./app:/app
       - ./docker/ini/${XDEBUG_INI:-octopus-ts2369.ini}:/usr/local/etc/php/conf.d/99-xdebug-e2e.ini:ro
-      - ./traces/worker:/tmp/xdebug-traces
-      - ./traces/worker-log:/tmp/xdebug-log
+      - ${TRACE_ROOT:-./traces}/worker:/tmp/xdebug-traces
+      - ${TRACE_ROOT:-./traces}/worker-log:/tmp/xdebug-log
