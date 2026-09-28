@@ -34,7 +34,7 @@ try:
         for c in n.get("children") or []:
             walk(c)
     walk(t["call_tree"])
-    print("returned trace_file:", t["trace_file"])
+    print("requested run_id:", r.get("run_id"), "| returned trace run_id:", t.get("run_id"), "| match:", r.get("run_id") == t.get("run_id"))
     print("returned uri:", t.get("uri"), "method:", t.get("http_method"))
     print("contains CartController->deleteItem:", any(n.endswith("CartController->deleteItem") for n in names))
     print("contains CartController->ping:", any(n.endswith("CartController->ping") for n in names))
@@ -42,6 +42,5 @@ except Exception as e:
     print("unparsable result:", body[:400], e)
 '
 wait "$bg"
-echo "[trace files produced during the run]"
-ls "$E2E_DIR/traces/classic" | wc -l
-ls "$E2E_DIR/traces/classic" | grep -c cart
+sleep 3
+echo "[after serve exited and background traffic ended] raw .xt left (not ingested, serve stopped): $(find "$E2E_DIR/traces/classic" -maxdepth 1 -name '*.xt' | wc -l); masked artifacts: $(find "$E2E_DIR/traces/classic/.legacy-map/artifacts" -name '*.json' 2>/dev/null | wc -l)"

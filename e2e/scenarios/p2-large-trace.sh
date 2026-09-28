@@ -12,10 +12,16 @@ port="$(port_of classic)"
 cd "$E2E_DIR/app" || exit 1
 
 echo "== (1) trigger_trace on a long request (lines=$lines_http)"
+sizes="$scratch/p2-large-sizes.txt"
+: > "$sizes"
+( while :; do find "$E2E_DIR/traces/classic" -maxdepth 1 -name '*.xt' -printf '%s %f\n' >> "$sizes"; sleep 1; done ) &
+sampler=$!
 python3 ../scenarios/mcp_client.py --bin "$bin" --dir ../traces/classic --max-chars 400 \
     --step trigger_trace "{\"url\":\"http://127.0.0.1:$port/catalog/prices?lines=$lines_http\",\"method\":\"GET\",\"timeout\":120}" \
     --step sleep 60 --step list_traces '{}'
-list_traces classic
+kill "$sampler"
+echo "largest raw .xt seen while serve was running: $(sort -n "$sizes" | tail -1)"
+echo "after serve: raw .xt left: $(find "$E2E_DIR/traces/classic" -maxdepth 1 -name '*.xt' | wc -l); masked artifacts: $(find "$E2E_DIR/traces/classic/.legacy-map/artifacts" -name '*.json' | wc -l) ($(du -b "$E2E_DIR/traces/classic/.legacy-map/artifacts" | cut -f1) bytes)"
 rm -f "$E2E_DIR"/traces/classic/*.xt
 
 echo "== (2) dev container rebuild inside the traced request"

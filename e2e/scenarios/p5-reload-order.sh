@@ -30,11 +30,14 @@ for b in blocks[1:]:
         items = json.loads(body)
         print("list_traces returned", len(items), "entries; first 3 (newest-first order):")
         for it in items[:3]:
-            print("  ", it["trace_file"].rsplit("/", 1)[-1], "| uri:", it.get("uri"))
-        print("  checkout newest file present:", any("1790599999" in it["trace_file"] for it in items))
-        print("  admin/constants/list-update traces present:", sum("_admin_constants_list-update" in it["trace_file"] for it in items), "of 5 on disk")
+            print("  ", it.get("uri"), "|", it.get("status"), "|", it["trace_file"].rsplit("/", 1)[-1])
+        counts = {}
+        for it in items:
+            counts[it.get("uri")] = counts.get(it.get("uri"), 0) + 1
+        print("  entries per uri (on disk: 5 each, 6 for /checkout, /zz/old/report has the oldest mtime):", counts)
     elif head.startswith("get_last_trace"):
         items = json.loads(body)
-        print("get_last_trace(1) ->", items[0]["trace_file"].rsplit("/", 1)[-1], "| uri:", items[0].get("uri"))
+        print("get_last_trace(1) ->", items[0].get("uri"), "| file:", items[0]["trace_file"].rsplit("/", 1)[-1])
 '
+echo "[after serve] raw .xt left: $(find "$dir" -maxdepth 1 -name '*.xt' | wc -l); masked artifacts: $(find "$dir/.legacy-map/artifacts" -name '*.json' 2>/dev/null | wc -l)"
 rm -rf "$dir"
