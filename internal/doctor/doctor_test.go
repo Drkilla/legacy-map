@@ -80,3 +80,15 @@ func TestParseFacts(t *testing.T) {
 		t.Fatalf("got %+v", f)
 	}
 }
+
+func TestParseFacts_XdebugMessageAfterTheFacts(t *testing.T) {
+	out := "\n" + `{"loaded":true,"version":"3.5.3","mode_env":"","mode_ini":"debug","start":"1","output_dir":"/tmp","format":"0","name":"trace.%c","collect_return":"0","compression":"0","frankenphp_config":"","app_env":"dev","cache_container":"","cache_stale":false}` +
+		"Xdebug: [Step Debug] Could not connect to debugging client. Tried: host.docker.internal:9003 (through xdebug.client_host/xdebug.client_port).\n\n"
+	f, err := ParseFacts(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.Loaded || f.ModeINI != "debug" || f.Start != "1" {
+		t.Fatalf("got %+v", f)
+	}
+}

@@ -19,6 +19,13 @@ var dockerExec = func(dir string, args ...string) (string, error) {
 	return string(out), err
 }
 
+var dockerOutput = func(dir string, args ...string) (string, error) {
+	cmd := exec.Command("docker", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	return string(out), err
+}
+
 var setupCmd = &cobra.Command{
 	Use:   "setup",
 	Short: "Enable XDebug tracing on a Docker Compose service without touching any project file",
@@ -90,7 +97,7 @@ func runSetup(cmd *cobra.Command, args []string) error {
 
 	service := flagSetupService
 	if service == "" {
-		out, err := dockerExec(root, composeArgs(files, "ps", "--services")...)
+		out, err := dockerOutput(root, composeArgs(files, "ps", "--services")...)
 		if err == nil {
 			service = pickPHPService(out)
 		}
@@ -100,7 +107,7 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	}
 
 	scanDir := "/usr/local/etc/php/conf.d"
-	if out, err := dockerExec(root, composeArgs(files, "exec", "-T", service, "php", "--ini")...); err == nil {
+	if out, err := dockerOutput(root, composeArgs(files, "exec", "-T", service, "php", "--ini")...); err == nil {
 		for _, line := range strings.Split(out, "\n") {
 			if v, ok := strings.CutPrefix(line, "Scan for additional .ini files in:"); ok && strings.TrimSpace(v) != "" && strings.TrimSpace(v) != "(none)" {
 				scanDir = strings.TrimSpace(v)
@@ -109,7 +116,7 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	}
 
 	mode, startWith := "", ""
-	if out, err := dockerExec(root, composeArgs(files, "exec", "-T", service, "php", "-r", `echo (getenv("XDEBUG_MODE") ?: ini_get("xdebug.mode")), "|", ini_get("xdebug.start_with_request");`)...); err == nil {
+	if out, err := dockerOutput(root, composeArgs(files, "exec", "-T", service, "php", "-r", `echo (getenv("XDEBUG_MODE") ?: ini_get("xdebug.mode")), "|", ini_get("xdebug.start_with_request");`)...); err == nil {
 		mode, startWith, _ = strings.Cut(strings.TrimSpace(out), "|")
 	}
 	keepDebug := strings.Contains(mode, "debug")

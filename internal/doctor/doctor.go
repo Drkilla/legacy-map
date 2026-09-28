@@ -77,7 +77,7 @@ func ParseFacts(output string) (Facts, error) {
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(line, "{") {
-			if err := json.Unmarshal([]byte(line), &f); err != nil {
+			if err := json.NewDecoder(strings.NewReader(line)).Decode(&f); err != nil {
 				return f, fmt.Errorf("unreadable facts: %w", err)
 			}
 			found = true

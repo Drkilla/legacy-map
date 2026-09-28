@@ -31,24 +31,34 @@ func gitProject(t *testing.T) string {
 
 type dockerCall struct{ args string }
 
+const xdebugConnectMessage = "Xdebug: [Step Debug] Could not connect to debugging client. Tried: host.docker.internal:9003 (through xdebug.client_host/xdebug.client_port).\n"
+
 func fakeDocker(t *testing.T) *[]dockerCall {
 	t.Helper()
 	var calls []dockerCall
-	orig := dockerExec
-	dockerExec = func(dir string, args ...string) (string, error) {
+	respond := func(args []string) (string, string) {
 		joined := strings.Join(args, " ")
 		calls = append(calls, dockerCall{joined})
 		switch {
 		case strings.Contains(joined, "ps --services"):
-			return "php\nnginx\n", nil
+			return "php\nnginx\n", ""
 		case strings.Contains(joined, "php --ini"):
-			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: /usr/local/etc/php/conf.d\n", nil
+			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: /usr/local/etc/php/conf.d\n", xdebugConnectMessage
 		case strings.Contains(joined, "php -r"):
-			return "debug|yes", nil
+			return "debug|1", xdebugConnectMessage
 		}
-		return "", nil
+		return "", ""
 	}
-	t.Cleanup(func() { dockerExec = orig })
+	origExec, origOutput := dockerExec, dockerOutput
+	dockerExec = func(dir string, args ...string) (string, error) {
+		stdout, stderr := respond(args)
+		return stdout + stderr, nil
+	}
+	dockerOutput = func(dir string, args ...string) (string, error) {
+		stdout, _ := respond(args)
+		return stdout, nil
+	}
+	t.Cleanup(func() { dockerExec, dockerOutput = origExec, origOutput })
 	return &calls
 }
 
@@ -102,6 +112,24 @@ func TestSetupAndTeardown_TouchNoFileOfTheProject(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, "compose.override.yaml")); !os.IsNotExist(err) {
 		t.Fatal("teardown should remove the overlay files")
+	}
+}
+
+func TestSetup_KeepsTheDebuggerOnWhenXdebugPrintsAConnectionError(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
+	fakeDocker(t)
+	if err := runSetup(setupCmd, nil); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	state, _ := overlay.StateDirFor(dir)
+	data, err := os.ReadFile(filepath.Join(state, overlay.OverrideName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `XDEBUG_SESSION: "PHPSTORM"`) || !strings.Contains(string(data), `XDEBUG_MODE: "debug,trace"`) {
+		t.Fatalf("debug was always on (start_with_request=1): the override should keep it on, got\n%s", data)
 	}
 }
 
