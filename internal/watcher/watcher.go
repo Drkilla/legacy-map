@@ -248,6 +248,17 @@ func (w *Watcher) waitReady(path string) (os.FileInfo, bool, bool) {
 	}
 }
 
+func HasTraceEnd(path string) bool {
+	if strings.HasSuffix(path, ".gz") {
+		return true
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return hasTraceEnd(path, info.Size())
+}
+
 func hasTraceEnd(path string, size int64) bool {
 	f, err := os.Open(path)
 	if err != nil {
@@ -276,8 +287,12 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 	start := time.Now()
 	traceStart, _ := parser.ReadTraceStart(path)
 	cfg := w.cfg.Filter
-	if focus := w.store.RunFocus(runID); runID != "" && len(focus) > 0 {
-		cfg = cfg.WithFocus(append(append([]string(nil), cfg.Focus...), focus...))
+	if runID != "" {
+		opts := w.store.RunOptions(runID)
+		if len(opts.Focus) > 0 {
+			cfg = cfg.WithFocus(append(append([]string(nil), cfg.Focus...), opts.Focus...))
+		}
+		cfg = cfg.WithExcluded(opts.Excludes)
 	}
 	result, err := calltree.ParseTraceFile(path, cfg, w.cfg.PathPrefix, w.cfg.BuildOptions)
 	if err != nil {
@@ -333,42 +348,53 @@ func artifactKey(path, traceStart string) string {
 }
 
 func (w *Watcher) artifactDir() string {
-	return filepath.Join(w.cfg.Dir, ".legacy-map", "artifacts")
+	return ArtifactDir(w.cfg.Dir)
+}
+
+func ArtifactDir(traceDir string) string {
+	return filepath.Join(traceDir, ".legacy-map", "artifacts")
 }
 
 func (w *Watcher) retain(rawPath, key string, sourceMTime time.Time, result *calltree.TraceResult) {
-	dir := w.artifactDir()
+	if _, err := RetainArtifact(w.cfg.Dir, rawPath, key, sourceMTime, result, w.cfg.KeepRaw); err != nil {
+		log.Printf("✗ %v — raw trace kept", err)
+	}
+}
+
+func ArtifactKey(rawPath, traceStart string) string {
+	return artifactKey(rawPath, traceStart)
+}
+
+func RetainArtifact(traceDir, rawPath, key string, sourceMTime time.Time, result *calltree.TraceResult, keepRaw bool) (string, error) {
+	dir := ArtifactDir(traceDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("✗ Cannot create %s: %v — raw trace kept", dir, err)
-		return
+		return "", fmt.Errorf("cannot create %s: %w", dir, err)
 	}
 	target := filepath.Join(dir, key[:16]+".json")
-	if !w.cfg.KeepRaw {
+	if !keepRaw {
 		result.TraceFile = target
 	}
 	data, err := json.Marshal(artifact{Key: key, SourceMTime: sourceMTime, IngestedAt: time.Now(), Trace: result})
 	if err != nil {
-		log.Printf("✗ Cannot encode artifact for %s: %v — raw trace kept", filepath.Base(rawPath), err)
 		result.TraceFile = rawPath
-		return
+		return "", fmt.Errorf("cannot encode artifact for %s: %w", filepath.Base(rawPath), err)
 	}
 	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		log.Printf("✗ Cannot write %s: %v — raw trace kept", tmp, err)
 		result.TraceFile = rawPath
-		return
+		return "", fmt.Errorf("cannot write %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, target); err != nil {
-		log.Printf("✗ Cannot write %s: %v — raw trace kept", target, err)
 		result.TraceFile = rawPath
-		return
+		return "", fmt.Errorf("cannot write %s: %w", target, err)
 	}
-	if w.cfg.KeepRaw {
-		return
+	if keepRaw {
+		return target, nil
 	}
 	if err := os.Remove(rawPath); err != nil && !os.IsNotExist(err) {
 		log.Printf("⚠ Cannot delete raw trace %s: %v", filepath.Base(rawPath), err)
 	}
+	return target, nil
 }
 
 func (w *Watcher) loadArtifacts() {

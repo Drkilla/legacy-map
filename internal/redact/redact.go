@@ -95,6 +95,15 @@ func Reveal(v string) string {
 	return out
 }
 
+func Text(s string) string {
+	out := bearerPattern.ReplaceAllString(s, "${1}"+redacted)
+	out = apiKeyPattern.ReplaceAllString(out, redacted)
+	out = jwtPattern.ReplaceAllString(out, redacted)
+	out = urlCredentials.ReplaceAllString(out, "${1}"+redacted+"@")
+	out = emailPattern.ReplaceAllString(out, redacted)
+	return redactIdentifiers(out)
+}
+
 func URI(u string) string {
 	if u == "" {
 		return ""

@@ -32,14 +32,19 @@ type Store struct {
 	seq       int
 	sourceDir string
 	pending   map[string]PendingIngest
-	runFocus  map[string][]string
+	runOpts   map[string]RunOptions
+}
+
+type RunOptions struct {
+	Focus    []string
+	Excludes []string
 }
 
 func NewStore(size int) *Store {
 	if size <= 0 {
 		size = 20
 	}
-	return &Store{size: size, pending: map[string]PendingIngest{}, runFocus: map[string][]string{}}
+	return &Store{size: size, pending: map[string]PendingIngest{}, runOpts: map[string]RunOptions{}}
 }
 
 func (s *Store) Add(r *calltree.TraceResult) {
@@ -201,14 +206,14 @@ func (s *Store) PendingRun(runID string) (PendingIngest, bool) {
 	return PendingIngest{}, false
 }
 
-func (s *Store) SetRunFocus(runID string, focus []string) {
+func (s *Store) SetRunOptions(runID string, opts RunOptions) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.runFocus[runID] = focus
+	s.runOpts[runID] = opts
 }
 
-func (s *Store) RunFocus(runID string) []string {
+func (s *Store) RunOptions(runID string) RunOptions {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.runFocus[runID]
+	return s.runOpts[runID]
 }

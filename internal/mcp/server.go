@@ -1,9 +1,8 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,12 +10,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/drkilla/legacy-map/internal/calltree"
+	"github.com/drkilla/legacy-map/internal/filter"
 	"github.com/drkilla/legacy-map/internal/redact"
+	"github.com/drkilla/legacy-map/internal/runner"
 	"github.com/drkilla/legacy-map/internal/watcher"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -26,9 +29,14 @@ import (
 // httpTimeout is the default HTTP timeout for trigger_trace (in seconds).
 // version is the legacy-map binary version reported to MCP clients.
 type Options struct {
-	HTTPTimeout int
-	Version     string
-	IngestWait  time.Duration
+	HTTPTimeout       int
+	Version           string
+	IngestWait        time.Duration
+	TraceDir          string
+	ComposeService    string
+	ContainerTraceDir string
+	WorkDir           string
+	CommandTimeout    time.Duration
 }
 
 func NewServer(store *watcher.Store, opts Options) *server.MCPServer {
@@ -47,6 +55,14 @@ func NewServer(store *watcher.Store, opts Options) *server.MCPServer {
 		defaultTimeout: opts.HTTPTimeout,
 		traceWait:      15 * time.Second,
 		ingestWait:     opts.IngestWait,
+	}))
+	s.AddTool(toolTraceCommand(), handleTraceCommand(store, commandConfig{
+		hostTraceDir:      opts.TraceDir,
+		containerTraceDir: opts.ContainerTraceDir,
+		composeService:    opts.ComposeService,
+		workDir:           opts.WorkDir,
+		timeout:           opts.CommandTimeout,
+		ingestWait:        opts.IngestWait,
 	}))
 
 	return s
@@ -170,6 +186,40 @@ Parameters:
 				},
 			},
 			Required: []string{"url"},
+		},
+	}
+}
+
+func toolTraceCommand() mcp.Tool {
+	return mcp.Tool{
+		Name: "trace_command",
+		Description: `Run a PHP script of the project with XDebug tracing (a PHPUnit test, a Symfony console command, a messenger consumer…) and return its filtered call tree.
+
+Use it when the behaviour to explain only happens outside HTTP: a functional test with the kernel browser, a command, a worker.
+Only PHP scripts relative to the project are accepted (php_args[0] is the script, e.g. "vendor/bin/phpunit" or "bin/console"); php options such as -r or -d are refused.
+The trace is correlated to the run through a run id, values are masked like trigger_trace, and PHPUnit internals are filtered out.`,
+		InputSchema: mcp.ToolInputSchema{
+			Type: "object",
+			Properties: map[string]any{
+				"php_args": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": `Arguments given to php, script first: ["vendor/bin/phpunit", "--filter", "DeleteOrderItemFromCartTest"]`,
+				},
+				"compose_service": map[string]any{
+					"type":        "string",
+					"description": "Docker Compose service to run the command in (default: the one given to legacy-map serve --compose-service, or the local php)",
+				},
+				"focus": map[string]any{
+					"type":        "string",
+					"description": "Comma-separated function prefixes to expand fully, vendor code included",
+				},
+				"timeout": map[string]any{
+					"type":        "integer",
+					"description": "Seconds before the command is killed (default: 300)",
+				},
+			},
+			Required: []string{"php_args"},
 		},
 	}
 }
@@ -333,14 +383,6 @@ func describePending(pending []watcher.PendingIngest) string {
 	return b.String()
 }
 
-func newRunID() string {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("lm-%016x", time.Now().UnixNano())
-	}
-	return "lm-" + hex.EncodeToString(b)
-}
-
 type triggerConfig struct {
 	defaultTimeout int
 	traceWait      time.Duration
@@ -372,13 +414,13 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 			return textResult(fmt.Sprintf("Invalid URL: %s", err)), nil
 		}
 		requestURI := u.RequestURI()
-		runID := newRunID()
+		runID := watcher.NewRunID()
 		q := u.Query()
 		q.Set("XDEBUG_TRACE", runID)
 		u.RawQuery = q.Encode()
 
 		if focus := req.GetString("focus", ""); focus != "" {
-			store.SetRunFocus(runID, strings.Split(focus, ","))
+			store.SetRunOptions(runID, watcher.RunOptions{Focus: strings.Split(focus, ",")})
 		}
 
 		countBefore := store.Count()
@@ -534,4 +576,160 @@ func jsonResult(v any) (*mcp.CallToolResult, error) {
 			mcp.TextContent{Type: "text", Text: string(b)},
 		},
 	}, nil
+}
+
+type commandConfig struct {
+	hostTraceDir      string
+	containerTraceDir string
+	composeService    string
+	workDir           string
+	timeout           time.Duration
+	traceWait         time.Duration
+	ingestWait        time.Duration
+}
+
+var composeServiceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+func validatePHPArgs(args []string) error {
+	if len(args) == 0 || args[0] == "" {
+		return errors.New("refused: php_args must start with a PHP script of the project")
+	}
+	first := args[0]
+	if strings.HasPrefix(first, "-") {
+		return fmt.Errorf("refused: php options (%s) are not allowed, php_args must start with a script path", first)
+	}
+	if filepath.IsAbs(first) {
+		return fmt.Errorf("refused: %s is absolute, the script must be relative to the project", first)
+	}
+	if clean := filepath.Clean(first); clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("refused: %s is outside the project", first)
+	}
+	return nil
+}
+
+func handleTraceCommand(store *watcher.Store, cfg commandConfig) server.ToolHandlerFunc {
+	if cfg.timeout <= 0 {
+		cfg.timeout = 5 * time.Minute
+	}
+	if cfg.traceWait <= 0 {
+		cfg.traceWait = 15 * time.Second
+	}
+	if cfg.ingestWait <= 0 {
+		cfg.ingestWait = 5 * time.Minute
+	}
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var phpArgs []string
+		if raw, ok := req.GetArguments()["php_args"].([]any); ok {
+			for _, a := range raw {
+				if s, ok := a.(string); ok {
+					phpArgs = append(phpArgs, s)
+				}
+			}
+		}
+		if err := validatePHPArgs(phpArgs); err != nil {
+			return textResult(err.Error()), nil
+		}
+		service := req.GetString("compose_service", cfg.composeService)
+		if service != "" && !composeServiceName.MatchString(service) {
+			return textResult(fmt.Sprintf("refused: %q is not a compose service name", service)), nil
+		}
+		hostDir, err := filepath.Abs(cfg.hostTraceDir)
+		if err != nil {
+			return textResult(fmt.Sprintf("trace directory: %s", err)), nil
+		}
+
+		runID := watcher.NewRunID()
+		var runOpts watcher.RunOptions
+		if focus := req.GetString("focus", ""); focus != "" {
+			runOpts.Focus = strings.Split(focus, ",")
+		}
+		if isPHPUnit(phpArgs) {
+			runOpts.Excludes, _ = filter.PresetExcludes("phpunit")
+		}
+		store.SetRunOptions(runID, runOpts)
+
+		timeout := cfg.timeout
+		if s := req.GetInt("timeout", 0); s > 0 {
+			timeout = time.Duration(s) * time.Second
+		}
+		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		c, err := runner.BuildContext(runCtx, runner.Spec{
+			Argv:              append([]string{"php"}, phpArgs...),
+			ComposeService:    service,
+			HostTraceDir:      hostDir,
+			ContainerTraceDir: cfg.containerTraceDir,
+			RunID:             runID,
+		})
+		if err != nil {
+			return textResult(err.Error()), nil
+		}
+		if cfg.workDir != "" {
+			c.Dir = cfg.workDir
+		}
+		var output bytes.Buffer
+		c.Stdout = &output
+		c.Stderr = &output
+
+		exitCode := 0
+		if err := c.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				return textResult(fmt.Sprintf("run %s: cannot start %s: %s", runID, c.Args[0], err)), nil
+			}
+			exitCode = exitErr.ExitCode()
+		}
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, cfg.traceWait)
+		defer cancelWait()
+		trace, ok := store.WaitForRun(waitCtx, runID)
+		if !ok && ctx.Err() == nil {
+			if _, pending := store.PendingRun(runID); pending {
+				ingestCtx, cancelIngest := context.WithTimeout(ctx, cfg.ingestWait)
+				defer cancelIngest()
+				trace, ok = store.WaitForRun(ingestCtx, runID)
+			}
+		}
+		tail := redact.Text(lastLines(output.String(), 20))
+		if !ok {
+			where := "the local php"
+			if service != "" {
+				where = fmt.Sprintf("service %q (with %s mounted on %s)", service, cfg.containerTraceDir, hostDir)
+			}
+			return textResult(fmt.Sprintf("run %s exited with status %d but no trace %s.xt was ingested from %s.\nXDebug must be loaded by %s (php -m | grep -i xdebug); run legacy-map doctor for a full diagnosis.\n\nOutput tail:\n%s",
+				runID, exitCode, runner.TraceName(runID), hostDir, where, tail)), nil
+		}
+
+		type commandResult struct {
+			RunID      string                `json:"run_id"`
+			Command    string                `json:"command"`
+			ExitCode   int                   `json:"exit_code"`
+			OutputTail string                `json:"output_tail"`
+			Trace      *calltree.TraceResult `json:"trace"`
+		}
+		return jsonResult(commandResult{
+			RunID:      runID,
+			Command:    "php " + strings.Join(phpArgs, " "),
+			ExitCode:   exitCode,
+			OutputTail: tail,
+			Trace:      trace,
+		})
+	}
+}
+
+func isPHPUnit(args []string) bool {
+	for _, a := range args {
+		if strings.Contains(filepath.Base(a), "phpunit") {
+			return true
+		}
+	}
+	return false
+}
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
 }

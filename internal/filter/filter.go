@@ -64,11 +64,13 @@ type Config struct {
 	// KeepInternal keeps PHP internal functions if true (disables layer 1).
 	KeepInternal bool
 	Focus        []string
+	excluded     []string
 }
 
 // NewDefaultConfig returns a Config with the default exclusion and app prefix lists.
 func NewDefaultConfig() *Config {
 	return &Config{
+		excluded:           append([]string(nil), DefaultExcludedNamespaces...),
 		ExcludedNamespaces: NewTrie(DefaultExcludedNamespaces),
 		ExcludedFunctions:  DefaultExcludedFunctions,
 		AppPrefixes:        NewTrie(DefaultAppPrefixes),
@@ -79,6 +81,7 @@ func NewDefaultConfig() *Config {
 // NewConfig builds a Config from explicit namespace lists.
 func NewConfig(excluded, appPrefixes []string) *Config {
 	return &Config{
+		excluded:           append([]string(nil), excluded...),
 		ExcludedNamespaces: NewTrie(excluded),
 		ExcludedFunctions:  DefaultExcludedFunctions,
 		AppPrefixes:        NewTrie(appPrefixes),
@@ -277,6 +280,16 @@ func (c *Config) WithFocus(patterns []string) *Config {
 			cp.Focus = append(cp.Focus, normalizeCallName(p))
 		}
 	}
+	return &cp
+}
+
+func (c *Config) WithExcluded(extra []string) *Config {
+	if len(extra) == 0 {
+		return c
+	}
+	cp := *c
+	cp.excluded = append(append([]string(nil), c.excluded...), extra...)
+	cp.ExcludedNamespaces = NewTrie(cp.excluded)
 	return &cp
 }
 

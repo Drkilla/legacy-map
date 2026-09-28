@@ -30,8 +30,8 @@ func init() {
 		"Application namespace prefixes (default: App\\ or composer.json autoload)")
 	diffCmd.Flags().StringVar(&flagPathPrefix, "path-prefix", "/app/",
 		"Path prefix to strip from filenames to make them relative")
-	diffCmd.Flags().StringVar(&flagPreset, "preset", "",
-		"Framework preset adding excluded namespaces (symfony, laravel)")
+	diffCmd.Flags().StringSliceVar(&flagPreset, "preset", nil,
+		"Framework presets adding excluded namespaces, comma-separated (symfony, laravel, phpunit)")
 	diffCmd.Flags().StringSliceVar(&flagFocus, "focus", nil,
 		"Function prefixes to expand fully, vendor code included")
 	diffCmd.Flags().StringVar(&flagDiffFormat, "format", "text",

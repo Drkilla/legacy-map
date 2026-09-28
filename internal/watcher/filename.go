@@ -1,14 +1,26 @@
 package watcher
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var xdebugTriggerParam = regexp.MustCompile(`^XDEBUG_(TRACE|TRIGGER|SESSION|SESSION_START|PROFILE)=`)
 
 var runIDPattern = regexp.MustCompile(`lm-[0-9a-f]{16}`)
+
+func NewRunID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("lm-%016x", time.Now().UnixNano())
+	}
+	return "lm-" + hex.EncodeToString(b)
+}
 
 func RunIDFromFilename(path string) string {
 	return runIDPattern.FindString(filepath.Base(path))

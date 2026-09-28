@@ -228,3 +228,113 @@ func TestTriggerTrace_FocusIsAppliedToItsRun(t *testing.T) {
 		t.Fatalf("expected the focused vendor method in the returned trace, got: %s", out)
 	}
 }
+
+func fakePHPWritingTrace(t *testing.T, fixture string) {
+	t.Helper()
+	bin := t.TempDir()
+	abs, _ := filepath.Abs(fixture)
+	script := `#!/usr/bin/env bash
+dir=""; name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d) case "$2" in xdebug.output_dir=*) dir="${2#*=}";; xdebug.trace_output_name=*) name="${2#*=}";; esac; shift 2;;
+    *) shift;;
+  esac
+done
+cp "` + abs + `" "$dir/$name.xt"
+echo "1 test, 4 assertions"
+exit 1
+`
+	os.WriteFile(filepath.Join(bin, "php"), []byte(script), 0755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestTraceCommand_TracesAPHPScript(t *testing.T) {
+	dir := t.TempDir()
+	w := watcher.New(watcher.Config{Dir: dir, BufferSize: 10, PathPrefix: "/app/"})
+	go w.Run()
+	t.Cleanup(w.Stop)
+	time.Sleep(200 * time.Millisecond)
+	fakePHPWritingTrace(t, filepath.Join("..", "..", "testdata", "vendor-sandwich.xt"))
+
+	h := handleTraceCommand(w.Store(), commandConfig{hostTraceDir: dir, timeout: 30 * time.Second})
+	out := callTool(t, h, context.Background(), map[string]any{
+		"php_args": []any{"bin/console", "app:cart:recalculate", "7"},
+		"focus":    `Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor::process`,
+	})
+	var res struct {
+		RunID    string `json:"run_id"`
+		ExitCode int    `json:"exit_code"`
+		Output   string `json:"output_tail"`
+		Trace    struct {
+			RunID    string `json:"run_id"`
+			CallTree any    `json:"call_tree"`
+		} `json:"trace"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("expected a JSON result, got: %s", out)
+	}
+	if res.RunID == "" || res.Trace.RunID != res.RunID || res.Trace.CallTree == nil {
+		t.Fatalf("expected the trace of the run, got: %s", out)
+	}
+	if res.ExitCode != 1 || !strings.Contains(res.Output, "4 assertions") {
+		t.Fatalf("expected exit code and output tail, got: %s", out)
+	}
+	if !strings.Contains(out, `"focus":true`) {
+		t.Fatalf("focus should apply to the command run: %s", out)
+	}
+}
+
+func TestTraceCommand_OnlyRunsPHPScriptsOfTheProject(t *testing.T) {
+	h := handleTraceCommand(watcher.NewStore(5), commandConfig{hostTraceDir: t.TempDir(), timeout: time.Second})
+	for _, args := range []map[string]any{
+		{"php_args": []any{"-r", "system('id');"}},
+		{"php_args": []any{"-d", "auto_prepend_file=/etc/passwd", "x.php"}},
+		{"php_args": []any{"../../outside.php"}},
+		{"php_args": []any{"/usr/local/bin/anything.php"}},
+		{"php_args": []any{"bin/console"}, "compose_service": "php; rm -rf /"},
+	} {
+		out := callTool(t, h, context.Background(), args)
+		if !strings.Contains(out, "refused") {
+			t.Errorf("expected %v to be refused, got: %s", args, out)
+		}
+	}
+}
+
+func TestTraceCommand_FiltersPHPUnitInternals(t *testing.T) {
+	dir := t.TempDir()
+	w := watcher.New(watcher.Config{Dir: dir, BufferSize: 10, PathPrefix: "/app/"})
+	go w.Run()
+	t.Cleanup(w.Stop)
+	time.Sleep(200 * time.Millisecond)
+	fakePHPWritingTrace(t, filepath.Join("..", "..", "testdata", "phpunit-kernel-browser.xt"))
+
+	out := callTool(t, handleTraceCommand(w.Store(), commandConfig{hostTraceDir: dir, timeout: 30 * time.Second}), context.Background(), map[string]any{
+		"php_args": []any{"vendor/bin/phpunit", "--filter", "DeleteOrderItemFromCartTest"},
+	})
+	var res struct {
+		Trace struct {
+			CallTree *calltree.CallNode `json:"call_tree"`
+		} `json:"trace"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Trace.CallTree == nil {
+		t.Fatalf("expected a trace, got: %s", out)
+	}
+	var visit func(n *calltree.CallNode)
+	var phpunitNodes []string
+	visit = func(n *calltree.CallNode) {
+		if strings.HasPrefix(n.FunctionName, `PHPUnit\`) && !n.External {
+			phpunitNodes = append(phpunitNodes, n.FunctionName)
+		}
+		for _, c := range n.Children {
+			visit(c)
+		}
+	}
+	visit(res.Trace.CallTree)
+	if len(phpunitNodes) > 0 {
+		t.Fatalf("PHPUnit internals should be filtered for a phpunit run, got %v", phpunitNodes)
+	}
+	if len(res.Trace.CallTree.Children) == 0 || !strings.HasPrefix(res.Trace.CallTree.Children[0].FunctionName, `App\Tests\`) {
+		t.Fatalf("the test method should be the first node under {main}, got %+v", res.Trace.CallTree.Children)
+	}
+}
