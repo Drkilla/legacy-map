@@ -38,3 +38,13 @@ func TestParse_FocusFlag(t *testing.T) {
 		t.Fatalf("expected the focused vendor method in the tree, got:\n%s", out)
 	}
 }
+
+func TestParse_RevealRequiresFocus(t *testing.T) {
+	flagFocus = nil
+	defer func() { flagFocus, flagReveal = nil, false }()
+	rootCmd.SetArgs([]string{"parse", "--reveal", "../testdata/secrets.xt"})
+	err := rootCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--focus") {
+		t.Fatalf("expected --reveal to require --focus, got %v", err)
+	}
+}

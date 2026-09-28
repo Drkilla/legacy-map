@@ -14,6 +14,7 @@ import (
 	"github.com/drkilla/legacy-map/internal/filter"
 	"github.com/drkilla/legacy-map/internal/format"
 	mcpserver "github.com/drkilla/legacy-map/internal/mcp"
+	"github.com/drkilla/legacy-map/internal/redact"
 	"github.com/drkilla/legacy-map/internal/watcher"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
@@ -60,6 +61,8 @@ var (
 	flagIngestWait  int
 	flagStall       int
 	flagFocus       []string
+	flagReveal      bool
+	flagKeepRaw     bool
 )
 
 func init() {
@@ -71,8 +74,10 @@ func init() {
 			"Application namespace prefixes (default: App\\)")
 		cmd.Flags().StringVar(&flagPathPrefix, "path-prefix", "/app/",
 			"Path prefix to strip from filenames to make them relative")
-		cmd.Flags().StringVar(&flagReturns, "returns", "truncate",
-			"Return value mode: truncate (default, 200 chars), type (type only), none (omit)")
+		cmd.Flags().StringVar(&flagReturns, "returns", "value",
+			"Return value mode: value (default, masked: numbers and booleans shown, other values reduced to their type), type (type only), none (omit)")
+		cmd.Flags().BoolVar(&flagReveal, "reveal", false,
+			"Show strings inside --focus subtrees (known secret shapes stay redacted)")
 		cmd.Flags().BoolVar(&flagNoCollapse, "no-collapse", false,
 			"Disable collapsing of trivial leaf calls (getters, setters, hydrations)")
 		cmd.Flags().StringVar(&flagPreset, "preset", "",
@@ -89,6 +94,8 @@ func init() {
 		"Output format: json (default), tree, mermaid, markdown")
 
 	for _, cmd := range []*cobra.Command{watchCmd, serveCmd} {
+		cmd.Flags().BoolVar(&flagKeepRaw, "keep-raw", false,
+			"Keep the raw .xt file after ingestion (default: deleted, only the masked artifact is kept)")
 		cmd.Flags().IntVar(&flagBufferSize, "buffer-size", 20,
 			"Number of recent traces to keep in memory")
 		cmd.Flags().IntVar(&flagStall, "stall-timeout", 10,
@@ -123,13 +130,18 @@ func parseTraceFile(path string, cfg *filter.Config, opts *calltree.BuildOptions
 		return nil, err
 	}
 	result.Timestamp = time.Now().Format(time.RFC3339)
-	result.HTTPMethod, result.URI = watcher.DetectURIFromFilename(path)
+	var uri string
+	result.HTTPMethod, uri = watcher.DetectURIFromFilename(path)
+	result.URI = redact.URI(uri)
 	result.RunID = watcher.RunIDFromFilename(path)
 	return result, nil
 }
 
 func runParse(cmd *cobra.Command, args []string) error {
 	path := args[0]
+	if flagReveal && len(flagFocus) == 0 {
+		return fmt.Errorf("--reveal shows strings inside focused calls only: add --focus=<Class::method>")
+	}
 	cfg, err := buildFilterConfig()
 	if err != nil {
 		return err
@@ -166,9 +178,14 @@ func runParse(cmd *cobra.Command, args []string) error {
 }
 
 func buildOptions() *calltree.BuildOptions {
+	mode := flagReturns
+	if mode == "truncate" {
+		mode = "value"
+	}
 	return &calltree.BuildOptions{
-		ReturnsMode: flagReturns,
+		ReturnsMode: mode,
 		Collapse:    !flagNoCollapse,
+		Reveal:      flagReveal,
 	}
 }
 
@@ -201,6 +218,7 @@ func runWatch(cmd *cobra.Command, args []string) error {
 		PathPrefix:   flagPathPrefix,
 		BuildOptions: buildOptions(),
 		StallTimeout: time.Duration(flagStall) * time.Second,
+		KeepRaw:      flagKeepRaw,
 	})
 
 	sigCh := make(chan os.Signal, 1)
@@ -224,11 +242,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// MCP server defaults: returns=type for token efficiency
 	serveOpts := buildOptions()
-	if !cmd.Flags().Changed("returns") {
-		serveOpts.ReturnsMode = "type"
-	}
 
 	w := watcher.New(watcher.Config{
 		Dir:          dir,
@@ -237,6 +251,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		PathPrefix:   flagPathPrefix,
 		BuildOptions: serveOpts,
 		StallTimeout: time.Duration(flagStall) * time.Second,
+		KeepRaw:      flagKeepRaw,
 	})
 
 	log.SetOutput(os.Stderr) // Keep log output on stderr, stdio is for MCP

@@ -155,8 +155,8 @@ func TestWatcher_StartupOrderFollowsModificationTime(t *testing.T) {
 		t.Fatal("existing traces not ingested")
 	}
 	last := w.Store().Last(3)
-	got := []string{filepath.Base(last[0].TraceFile), filepath.Base(last[1].TraceFile), filepath.Base(last[2].TraceFile)}
-	want := []string{names[2], names[1], names[0]}
+	got := []string{last[0].URI, last[1].URI, last[2].URI}
+	want := []string{"/checkout", "/admin/constants/list-update", "/zz/old/report"}
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("newest-first order should follow mtime: got %v, want %v", got, want)
@@ -179,5 +179,95 @@ func TestWatcher_ReportsIngestionInProgress(t *testing.T) {
 	p := w.Store().Pending()[0]
 	if filepath.Base(p.Path) != filepath.Base(path) || p.Size == 0 {
 		t.Fatalf("unexpected pending entry %+v", p)
+	}
+}
+
+func copySecretsFixture(t *testing.T, dir, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "secrets.xt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func grepDir(t *testing.T, dir string, needles []string) []string {
+	t.Helper()
+	var found []string
+	filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		data, _ := os.ReadFile(p)
+		for _, n := range needles {
+			if strings.Contains(string(data), n) {
+				found = append(found, fmt.Sprintf("%s in %s", n, p))
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+func TestWatcher_DeletesRawTraceAndKeepsOnlyTheMaskedArtifact(t *testing.T) {
+	dir := t.TempDir()
+	w := runWatcher(t, Config{Dir: dir, BufferSize: 5, PathPrefix: "/app/"})
+	time.Sleep(200 * time.Millisecond)
+	raw := copySecretsFixture(t, dir, "trace.1._api_badges_scan_token=abc123.1790500000.000001.xt")
+
+	if !waitFor(t, 5*time.Second, func() bool { return w.Store().Count() == 1 }) {
+		t.Fatal("trace not ingested")
+	}
+	if !waitFor(t, 2*time.Second, func() bool { _, err := os.Stat(raw); return os.IsNotExist(err) }) {
+		t.Fatal("raw trace should be deleted after ingestion")
+	}
+	if leaks := grepDir(t, dir, []string{"04A1B2C3D4E5F6", "sk_live_", "e2e-fixture-not-a-secret", "pa55w0rd", "abc123"}); len(leaks) > 0 {
+		t.Fatalf("secrets left on disk: %v", leaks)
+	}
+	artifacts, _ := filepath.Glob(filepath.Join(dir, ".legacy-map", "artifacts", "*.json"))
+	if len(artifacts) != 1 {
+		t.Fatalf("expected one masked artifact, got %v", artifacts)
+	}
+	if uri := w.Store().Last(1)[0].URI; strings.Contains(uri, "abc123") {
+		t.Fatalf("query values must be masked in the uri, got %q", uri)
+	}
+}
+
+func TestWatcher_KeepRaw(t *testing.T) {
+	dir := t.TempDir()
+	w := runWatcher(t, Config{Dir: dir, BufferSize: 5, KeepRaw: true})
+	time.Sleep(200 * time.Millisecond)
+	raw := copySecretsFixture(t, dir, "trace.1._api_badges_scan.1790500000.000001.xt")
+	if !waitFor(t, 5*time.Second, func() bool { return w.Store().Count() == 1 }) {
+		t.Fatal("trace not ingested")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(raw); err != nil {
+		t.Fatalf("--keep-raw should keep the raw trace: %v", err)
+	}
+}
+
+func TestWatcher_ReloadsMaskedArtifactsAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	first := New(Config{Dir: dir, BufferSize: 5})
+	go first.Run()
+	time.Sleep(200 * time.Millisecond)
+	copySecretsFixture(t, dir, "trace.1._api_badges_scan.1790500000.000001.xt")
+	if !waitFor(t, 5*time.Second, func() bool { return first.Store().Count() == 1 }) {
+		t.Fatal("trace not ingested")
+	}
+	time.Sleep(300 * time.Millisecond)
+	first.Stop()
+
+	second := runWatcher(t, Config{Dir: dir, BufferSize: 5})
+	if !waitFor(t, 3*time.Second, func() bool { return len(second.Store().All()) == 1 }) {
+		t.Fatal("masked artifact not reloaded after restart")
+	}
+	if uri := second.Store().Last(1)[0].URI; uri != "/api/badges/scan" {
+		t.Fatalf("reloaded trace uri = %q", uri)
 	}
 }

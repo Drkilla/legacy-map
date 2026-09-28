@@ -1,6 +1,9 @@
 package watcher
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +17,7 @@ import (
 	"github.com/drkilla/legacy-map/internal/calltree"
 	"github.com/drkilla/legacy-map/internal/filter"
 	"github.com/drkilla/legacy-map/internal/parser"
+	"github.com/drkilla/legacy-map/internal/redact"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -27,6 +31,7 @@ type Config struct {
 	GzipSettle          time.Duration
 	PollInterval        time.Duration
 	MaxConcurrentParses int
+	KeepRaw             bool
 }
 
 type fileState struct {
@@ -93,6 +98,7 @@ func (w *Watcher) Run() error {
 
 	log.Printf("👀 Watching %s for .xt/.xt.gz files (buffer: %d)", w.cfg.Dir, w.cfg.BufferSize)
 
+	w.loadArtifacts()
 	go w.processExisting()
 
 	for {
@@ -284,14 +290,19 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 	}
 
 	result.Timestamp = info.ModTime().Format(time.RFC3339)
-	result.HTTPMethod, result.URI = DetectURIFromFilename(path)
+	var uri string
+	result.HTTPMethod, uri = DetectURIFromFilename(path)
+	result.URI = redact.URI(uri)
 	result.RunID = runID
+	key := artifactKey(path, traceStart)
 	if !complete {
 		result.Incomplete = true
-		result.Warnings = append(result.Warnings, "no TRACE END: the file is still held open by a long-lived PHP process (FrankenPHP worker, daemon) or the process died; this is a partial snapshot")
+		result.Warnings = append(result.Warnings, "no TRACE END: the file is still held open by a long-lived PHP process (FrankenPHP worker, daemon) or the process died; this is a partial snapshot, the raw file is kept")
+	} else {
+		w.retain(path, key, info.ModTime(), result)
 	}
 
-	w.store.Put(result, path+"|"+traceStart, info.ModTime())
+	w.store.Put(result, key, info.ModTime())
 	w.mu.Lock()
 	st.size, st.modTime = info.Size(), info.ModTime()
 	w.mu.Unlock()
@@ -300,11 +311,84 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 	if method == "" {
 		method = "???"
 	}
-	uri := result.URI
-	if uri == "" {
-		uri = filepath.Base(path)
+	logURI := result.URI
+	if logURI == "" {
+		logURI = "(no URI in file name)"
 	}
 	log.Printf("✓ Trace parsed: %s %s — %d app calls (filtered from %d) in %s",
-		method, uri, result.FilteredCalls, result.TotalCalls, time.Since(start).Round(time.Millisecond))
+		method, logURI, result.FilteredCalls, result.TotalCalls, time.Since(start).Round(time.Millisecond))
 	return true
+}
+
+type artifact struct {
+	Key         string                `json:"key"`
+	SourceMTime time.Time             `json:"source_mtime"`
+	IngestedAt  time.Time             `json:"ingested_at"`
+	Trace       *calltree.TraceResult `json:"trace"`
+}
+
+func artifactKey(path, traceStart string) string {
+	sum := sha256.Sum256([]byte(path + "|" + traceStart))
+	return hex.EncodeToString(sum[:])
+}
+
+func (w *Watcher) artifactDir() string {
+	return filepath.Join(w.cfg.Dir, ".legacy-map", "artifacts")
+}
+
+func (w *Watcher) retain(rawPath, key string, sourceMTime time.Time, result *calltree.TraceResult) {
+	dir := w.artifactDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("✗ Cannot create %s: %v — raw trace kept", dir, err)
+		return
+	}
+	target := filepath.Join(dir, key[:16]+".json")
+	if !w.cfg.KeepRaw {
+		result.TraceFile = target
+	}
+	data, err := json.Marshal(artifact{Key: key, SourceMTime: sourceMTime, IngestedAt: time.Now(), Trace: result})
+	if err != nil {
+		log.Printf("✗ Cannot encode artifact for %s: %v — raw trace kept", filepath.Base(rawPath), err)
+		result.TraceFile = rawPath
+		return
+	}
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		log.Printf("✗ Cannot write %s: %v — raw trace kept", tmp, err)
+		result.TraceFile = rawPath
+		return
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		log.Printf("✗ Cannot write %s: %v — raw trace kept", target, err)
+		result.TraceFile = rawPath
+		return
+	}
+	if w.cfg.KeepRaw {
+		return
+	}
+	if err := os.Remove(rawPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("⚠ Cannot delete raw trace %s: %v", filepath.Base(rawPath), err)
+	}
+}
+
+func (w *Watcher) loadArtifacts() {
+	matches, err := filepath.Glob(filepath.Join(w.artifactDir(), "*.json"))
+	if err != nil {
+		return
+	}
+	for _, path := range matches {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var a artifact
+		if err := json.Unmarshal(data, &a); err != nil || a.Trace == nil {
+			log.Printf("⚠ Ignoring unreadable artifact %s", filepath.Base(path))
+			continue
+		}
+		w.store.Put(a.Trace, a.Key, a.SourceMTime)
+	}
+	if len(matches) > 0 {
+		log.Printf("✓ Loaded %d masked trace artifact(s) from %s", len(matches), w.artifactDir())
+	}
 }

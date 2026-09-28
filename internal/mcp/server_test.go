@@ -100,6 +100,7 @@ func TestTriggerTrace_ReturnsTheTraceOfItsOwnRequest(t *testing.T) {
 		RunID string `json:"run_id"`
 		Trace struct {
 			TraceFile string `json:"trace_file"`
+			RunID     string `json:"run_id"`
 			URI       string `json:"uri"`
 		} `json:"trace"`
 	}
@@ -109,8 +110,8 @@ func TestTriggerTrace_ReturnsTheTraceOfItsOwnRequest(t *testing.T) {
 	if strings.Contains(res.Trace.TraceFile, "background") {
 		t.Fatalf("trigger_trace returned the concurrent request's trace: %s", res.Trace.TraceFile)
 	}
-	if res.RunID == "" || !strings.Contains(res.Trace.TraceFile, res.RunID) {
-		t.Fatalf("expected the trace file to carry run id %q, got %s", res.RunID, res.Trace.TraceFile)
+	if res.RunID == "" || res.Trace.RunID != res.RunID {
+		t.Fatalf("expected the trace of run %q, got run %q (%s)", res.RunID, res.Trace.RunID, res.Trace.TraceFile)
 	}
 	if res.Trace.URI != "/cart/7/items/2" {
 		t.Fatalf("uri = %q", res.Trace.URI)

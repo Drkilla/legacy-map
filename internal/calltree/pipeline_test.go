@@ -1,6 +1,7 @@
 package calltree
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,5 +186,44 @@ func TestPipeline_SchemaVersion(t *testing.T) {
 	r := parseSandwich(t, sandwichPath, sandwichConfig(), nil)
 	if r.SchemaVersion != 2 {
 		t.Fatalf("schema_version = %d, want 2", r.SchemaVersion)
+	}
+}
+
+var fixtureSecrets = []string{"RFID-04A1B2C3D4E5F6", "04A1B2C3D4E5F6", "sk_live_", "e2e-fixture-not-a-secret", "pa55w0rd", "Jeanne Martin"}
+
+func TestPipeline_MasksValuesByDefault(t *testing.T) {
+	r := parseSandwich(t, "../../testdata/secrets.xt", sandwichConfig(), nil)
+	out, _ := json.Marshal(r)
+	for _, s := range fixtureSecrets {
+		if strings.Contains(string(out), s) {
+			t.Errorf("output leaks %q", s)
+		}
+	}
+	identify := findFirst(r.CallTree, `App\Security\BadgeReader->identify`)
+	if identify == nil || len(identify.Params) != 2 || identify.Params[0] != "string(19)" {
+		t.Fatalf("expected string params masked to their type, got %+v", identify)
+	}
+	recalc := findFirst(r.CallTree, `App\Cart\CartService->recalculate`)
+	if recalc == nil || len(recalc.Params) != 1 || recalc.Params[0] != "7" || recalc.ReturnValue != `object(App\Entity\Order)` {
+		t.Fatalf("expected numbers visible and objects typed, got %+v", recalc)
+	}
+}
+
+func TestPipeline_RevealOnlyInsideFocusAndStillRedactsPatterns(t *testing.T) {
+	cfg := sandwichConfig(`App\Security\BadgeReader::identify`)
+	r := parseSandwich(t, "../../testdata/secrets.xt", cfg, &BuildOptions{ReturnsMode: "value", Collapse: true, Reveal: true})
+	out, _ := json.Marshal(r)
+	for _, s := range []string{"04A1B2C3D4E5F6", "sk_live_", "e2e-fixture-not-a-secret", "pa55w0rd"} {
+		if strings.Contains(string(out), s) {
+			t.Errorf("revealed output still leaks %q", s)
+		}
+	}
+	label := findFirst(r.CallTree, `App\Security\BadgeReader->holderLabel`)
+	if label == nil || label.ReturnValue != "'awaiting_badge_check'" {
+		t.Fatalf("strings inside the focus should be revealed, got %+v", label)
+	}
+	recalc := findFirst(r.CallTree, `App\Cart\CartService->recalculate`)
+	if recalc == nil || recalc.ReturnValue != `object(App\Entity\Order)` {
+		t.Fatalf("values outside the focus stay masked, got %+v", recalc)
 	}
 }

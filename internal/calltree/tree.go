@@ -6,12 +6,14 @@ import (
 
 	"github.com/drkilla/legacy-map/internal/filter"
 	"github.com/drkilla/legacy-map/internal/parser"
+	"github.com/drkilla/legacy-map/internal/redact"
 )
 
 // BuildOptions controls post-processing of the call tree.
 type BuildOptions struct {
-	ReturnsMode string // "truncate" (default), "type", "none"
+	ReturnsMode string // "value" (default, masked), "type", "none"
 	Collapse    bool   // collapse trivial leaf calls (default: true)
+	Reveal      bool
 }
 
 // CallNode represents a single function call in the filtered call tree.
@@ -114,7 +116,7 @@ func BuildWithOptions(entries []parser.TraceEntry, cfg *filter.Config, totalRaw 
 	}
 	report.RawCalls = totalEntries
 
-	b := &treeBuilder{cfg: cfg, pathPrefix: pathPrefix, returnsMode: opts.ReturnsMode, report: report}
+	b := &treeBuilder{cfg: cfg, pathPrefix: pathPrefix, returnsMode: opts.ReturnsMode, reveal: opts.Reveal, report: report}
 	callTree := b.convert(root)
 
 	report.RepeatedCallsMerged += mergeRepeatedChildrenCounting(callTree)
@@ -200,6 +202,7 @@ type treeBuilder struct {
 	cfg         *filter.Config
 	pathPrefix  string
 	returnsMode string
+	reveal      bool
 	report      *FilterReport
 }
 
@@ -240,7 +243,7 @@ func (b *treeBuilder) convert(bn *buildNode) *CallNode {
 		return &CallNode{Children: promoted}
 	}
 
-	node := entryToCallNode(bn, b.pathPrefix, b.returnsMode)
+	node := entryToCallNode(bn, b.pathPrefix, b.returnsMode, false)
 	extSeen := map[string]bool{}
 	addExternal := func(child *buildNode) {
 		name := child.entry.FunctionName
@@ -302,7 +305,7 @@ func (b *treeBuilder) promote(bn *buildNode) []*CallNode {
 }
 
 func (b *treeBuilder) focusSubtree(bn *buildNode, root bool) *CallNode {
-	node := entryToCallNode(bn, b.pathPrefix, b.returnsMode)
+	node := entryToCallNode(bn, b.pathPrefix, b.returnsMode, b.reveal)
 	node.Focus = root
 	node.inFocus = true
 	node.Children = b.focusChildren(bn)
@@ -329,27 +332,38 @@ func duration(bn *buildNode) float64 {
 }
 
 // entryToCallNode creates a CallNode from a buildNode.
-func entryToCallNode(bn *buildNode, pathPrefix string, returnsMode string) *CallNode {
+func entryToCallNode(bn *buildNode, pathPrefix string, returnsMode string, reveal bool) *CallNode {
 	className, methodName := splitFunctionName(bn.entry.FunctionName)
-
-	var durationMs float64
-	if bn.exitTime > 0 && bn.entry.Timestamp > 0 {
-		durationMs = (bn.exitTime - bn.entry.Timestamp) * 1000
-	}
 
 	file := bn.entry.Filename
 	if pathPrefix != "" {
 		file = strings.TrimPrefix(file, pathPrefix)
 	}
 
+	value := redact.Mask
+	if reveal {
+		value = redact.Reveal
+	}
+
 	var retVal string
 	switch returnsMode {
 	case "none":
-		// omit
 	case "type":
-		retVal = ExtractType(bn.returnVal)
-	default: // "truncate"
-		retVal = truncate(bn.returnVal, maxValueLen)
+		if redact.Mask(bn.returnVal) == "masked" {
+			retVal = "masked"
+		} else {
+			retVal = ExtractType(bn.returnVal)
+		}
+	default:
+		retVal = value(bn.returnVal)
+	}
+
+	var params []string
+	if len(bn.entry.Params) > 0 {
+		params = make([]string, len(bn.entry.Params))
+		for i, p := range bn.entry.Params {
+			params[i] = value(p)
+		}
 	}
 
 	return &CallNode{
@@ -358,9 +372,9 @@ func entryToCallNode(bn *buildNode, pathPrefix string, returnsMode string) *Call
 		MethodName:   methodName,
 		File:         file,
 		Line:         bn.entry.LineNumber,
-		Params:       truncateStrings(bn.entry.Params, maxValueLen),
+		Params:       params,
 		ReturnValue:  retVal,
-		DurationMs:   durationMs,
+		DurationMs:   duration(bn),
 	}
 }
 
@@ -410,17 +424,6 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
-}
-
-func truncateStrings(ss []string, max int) []string {
-	if len(ss) == 0 {
-		return ss
-	}
-	out := make([]string, len(ss))
-	for i, s := range ss {
-		out[i] = truncate(s, max)
-	}
-	return out
 }
 
 // splitFunctionName extracts class and method from "Class->method" or "Class::method".

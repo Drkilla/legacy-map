@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/drkilla/legacy-map/internal/calltree"
+	"github.com/drkilla/legacy-map/internal/redact"
 	"github.com/drkilla/legacy-map/internal/watcher"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -126,6 +127,7 @@ USE THIS TOOL whenever the user asks:
 - any question about runtime behavior, execution flow, or what code is actually called
 
 This gives the REAL execution flow captured at runtime, not static code analysis.
+Values are masked: numbers, booleans and null are shown, strings, arrays and objects are reduced to their type (string(12), array(3), object(App\Entity\Order)); strings are shown only inside a focus when the server runs with --reveal, and known secret shapes are redacted even then.
 Each call gets a run id sent as the XDEBUG_TRACE trigger value; the returned trace is the one whose file name carries that id, never a trace of another request (xdebug.trace_output_name must contain %R).
 The result is filtered to show only application code (App\ namespace), with framework internals collapsed.
 
@@ -436,7 +438,7 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 		}
 
 		trace.HTTPMethod = method
-		trace.URI = requestURI
+		trace.URI = redact.URI(requestURI)
 
 		type triggerResult struct {
 			HTTPStatus int                   `json:"http_status"`
@@ -447,7 +449,7 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 		}
 		result := triggerResult{
 			HTTPStatus: statusCode,
-			Request:    fmt.Sprintf("%s %s", method, rawURL),
+			Request:    fmt.Sprintf("%s %s://%s%s", method, u.Scheme, u.Host, redact.URI(requestURI)),
 			RunID:      runID,
 			Trace:      trace,
 		}
