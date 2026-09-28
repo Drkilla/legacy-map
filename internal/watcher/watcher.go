@@ -39,6 +39,7 @@ type fileState struct {
 	dirty   bool
 	size    int64
 	modTime time.Time
+	failure PendingIngest
 }
 
 type Watcher struct {
@@ -198,8 +199,11 @@ func (w *Watcher) ingestLoop(path string, st *fileState) {
 			continue
 		}
 		st.running = false
+		failure := st.failure
 		w.mu.Unlock()
-		if !failed {
+		if failed {
+			w.store.SetPending(failure)
+		} else {
 			w.store.ClearPending(path)
 		}
 		return
@@ -297,9 +301,10 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 	result, err := calltree.ParseTraceFile(path, cfg, w.cfg.PathPrefix, w.cfg.BuildOptions)
 	if err != nil {
 		log.Printf("✗ Parse error %s: %v", filepath.Base(path), err)
-		w.store.SetPending(PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "failed", Error: err.Error()})
+		failure := PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "failed", Error: err.Error()}
+		w.store.SetPending(failure)
 		w.mu.Lock()
-		st.size, st.modTime = info.Size(), info.ModTime()
+		st.size, st.modTime, st.failure = info.Size(), info.ModTime(), failure
 		w.mu.Unlock()
 		return false
 	}

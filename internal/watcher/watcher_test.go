@@ -271,3 +271,19 @@ func TestWatcher_ReloadsMaskedArtifactsAfterRestart(t *testing.T) {
 		t.Fatalf("reloaded trace uri = %q", uri)
 	}
 }
+
+func TestWatcher_UnreadableTraceStaysReportedAsFailed(t *testing.T) {
+	dir := t.TempDir()
+	w := runWatcher(t, Config{Dir: dir, BufferSize: 5})
+	time.Sleep(200 * time.Millisecond)
+
+	lines := fixtureLines(t)
+	broken := append(append([]string(nil), lines[:3]...), "garbage", lines[len(lines)-1])
+	os.WriteFile(filepath.Join(dir, "trace.1._broken.1790500000.000002.xt"), []byte(strings.Join(broken, "\n")+"\n"), 0644)
+
+	time.Sleep(2 * time.Second)
+	pending := w.Store().Pending()
+	if len(pending) != 1 || pending[0].State != "failed" || pending[0].Error == "" {
+		t.Fatalf("an unreadable trace should stay reported as failed with its error, got %+v", pending)
+	}
+}
