@@ -367,3 +367,23 @@ func TestTriggerTrace_WarmsUpWithAnUntracedRequestFirst(t *testing.T) {
 		t.Fatalf("warmup=false should send the traced request only, got %+v", requests)
 	}
 }
+
+func TestOutputsHideIdentifiersFromTraceFileNames(t *testing.T) {
+	const leak = "04A1B2C3D4E5F6"
+	store := watcher.NewStore(5)
+	store.SetPending(watcher.PendingIngest{Path: "/traces/trace.1._api_badges_RFID-04A1B2C3D4E5F6_scan_XDEBUG_TRACE=lm-0123456789abcdef.1790500000.000001.xt", RunID: "lm-0123456789abcdef", Size: 1 << 20, State: "writing"})
+
+	outputs := map[string]string{
+		"list_traces":           callTool(t, handleListTraces(store), context.Background(), map[string]any{}),
+		"get_last_trace":        callTool(t, handleGetLastTrace(store), context.Background(), map[string]any{}),
+		"trigger_trace failure": traceNotFoundMessage(store, "GET", "http://127.0.0.1:8081/api/badges/RFID-04A1B2C3D4E5F6/scan?token=abc123", "lm-0123456789abcdef", 200, false, 30, 15*time.Second, 0),
+	}
+	for name, out := range outputs {
+		if strings.Contains(out, leak) || strings.Contains(out, "abc123") {
+			t.Errorf("%s leaks an identifier from a URI or a trace file name:\n%s", name, out)
+		}
+		if !strings.Contains(out, "lm-0123456789abcdef") {
+			t.Errorf("%s should still name the run id:\n%s", name, out)
+		}
+	}
+}

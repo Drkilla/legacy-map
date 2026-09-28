@@ -194,7 +194,7 @@ func runIngest(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "✓ Ingested %s → %s\n", filepath.Base(path), result.TraceFile)
+		fmt.Fprintf(os.Stderr, "✓ Ingested %s → %s\n", watcher.MaskedName(path), result.TraceFile)
 		if err := printResult(result); err != nil {
 			return err
 		}

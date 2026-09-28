@@ -300,8 +300,9 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 	}
 	result, err := calltree.ParseTraceFile(path, cfg, w.cfg.PathPrefix, w.cfg.BuildOptions)
 	if err != nil {
-		log.Printf("✗ Parse error %s: %v", filepath.Base(path), err)
-		failure := PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "failed", Error: err.Error()}
+		reason := strings.ReplaceAll(err.Error(), path, MaskedPath(path))
+		log.Printf("✗ Parse error %s: %s", MaskedName(path), reason)
+		failure := PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "failed", Error: reason}
 		w.store.SetPending(failure)
 		w.mu.Lock()
 		st.size, st.modTime, st.failure = info.Size(), info.ModTime(), failure
@@ -310,6 +311,7 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 	}
 
 	result.Timestamp = info.ModTime().Format(time.RFC3339)
+	result.TraceFile = MaskedPath(path)
 	var uri string
 	result.HTTPMethod, uri = DetectURIFromFilename(path)
 	result.URI = redact.URI(uri)
@@ -376,28 +378,26 @@ func RetainArtifact(traceDir, rawPath, key string, sourceMTime time.Time, result
 		return "", fmt.Errorf("cannot create %s: %w", dir, err)
 	}
 	target := filepath.Join(dir, key[:16]+".json")
-	if !keepRaw {
-		result.TraceFile = target
-	}
+	result.TraceFile = target
 	data, err := json.Marshal(artifact{Key: key, SourceMTime: sourceMTime, IngestedAt: time.Now(), Trace: result})
 	if err != nil {
-		result.TraceFile = rawPath
-		return "", fmt.Errorf("cannot encode artifact for %s: %w", filepath.Base(rawPath), err)
+		result.TraceFile = MaskedPath(rawPath)
+		return "", fmt.Errorf("cannot encode artifact for %s: %w", MaskedName(rawPath), err)
 	}
 	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		result.TraceFile = rawPath
+		result.TraceFile = MaskedPath(rawPath)
 		return "", fmt.Errorf("cannot write %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, target); err != nil {
-		result.TraceFile = rawPath
+		result.TraceFile = MaskedPath(rawPath)
 		return "", fmt.Errorf("cannot write %s: %w", target, err)
 	}
 	if keepRaw {
 		return target, nil
 	}
 	if err := os.Remove(rawPath); err != nil && !os.IsNotExist(err) {
-		log.Printf("⚠ Cannot delete raw trace %s: %v", filepath.Base(rawPath), err)
+		log.Printf("⚠ Cannot delete raw trace %s: %v", MaskedName(rawPath), strings.ReplaceAll(err.Error(), rawPath, MaskedPath(rawPath)))
 	}
 	return target, nil
 }

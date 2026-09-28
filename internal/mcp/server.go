@@ -350,7 +350,7 @@ func handleListTraces(store *watcher.Store) server.ToolHandlerFunc {
 				SizeBytes: p.Size,
 				SinceSec:  int(time.Since(p.Since).Seconds()),
 				Error:     p.Error,
-				TraceFile: p.Path,
+				TraceFile: watcher.MaskedPath(p.Path),
 			})
 		}
 		for _, t := range all {
@@ -379,7 +379,10 @@ func describePending(pending []watcher.PendingIngest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d trace file(s) being ingested:", len(pending))
 	for _, p := range pending {
-		fmt.Fprintf(&b, "\n  - %s (%.1f MB, %s for %ds", filepath.Base(p.Path), float64(p.Size)/(1<<20), p.State, int(time.Since(p.Since).Seconds()))
+		fmt.Fprintf(&b, "\n  - %s (%.1f MB, %s for %ds", watcher.MaskedName(p.Path), float64(p.Size)/(1<<20), p.State, int(time.Since(p.Since).Seconds()))
+		if p.RunID != "" {
+			fmt.Fprintf(&b, ", run %s", p.RunID)
+		}
 		if p.Error != "" {
 			fmt.Fprintf(&b, ": %s", p.Error)
 		}
@@ -474,7 +477,11 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 		statusCode := 0
 		if err != nil {
 			if !isTimeoutError(err) {
-				return textResult(fmt.Sprintf("HTTP error on %s %s (run %s): %s", method, rawURL, runID, err)), nil
+				var urlErr *url.Error
+				if errors.As(err, &urlErr) {
+					err = urlErr.Err
+				}
+				return textResult(fmt.Sprintf("HTTP error on %s %s (run %s): %s", method, maskURL(rawURL), runID, err)), nil
 			}
 			httpTimedOut = true
 		} else {
@@ -523,16 +530,25 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 	}
 }
 
+func maskURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "(unparsable URL)"
+	}
+	return fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, redact.URI(u.RequestURI()))
+}
+
 func traceNotFoundMessage(store *watcher.Store, method, rawURL, runID string, statusCode int, httpTimedOut bool, timeout int, waited time.Duration, countBefore int) string {
 	var b strings.Builder
+	shownURL := maskURL(rawURL)
 	dir := store.SourceDir()
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
 	if httpTimedOut {
-		fmt.Fprintf(&b, "HTTP request %s %s timed out after %ds", method, rawURL, timeout)
+		fmt.Fprintf(&b, "HTTP request %s %s timed out after %ds", method, shownURL, timeout)
 	} else {
-		fmt.Fprintf(&b, "Request %s %s returned status %d", method, rawURL, statusCode)
+		fmt.Fprintf(&b, "Request %s %s returned status %d", method, shownURL, statusCode)
 	}
 	fmt.Fprintf(&b, ", but no trace for run %s appeared in %s within %ds.\n\n", runID, dir, int(waited.Seconds()))
 
@@ -546,7 +562,14 @@ func traceNotFoundMessage(store *watcher.Store, method, rawURL, runID string, st
 				fmt.Fprintf(&b, "  … %d more\n", len(others)-5)
 				break
 			}
-			fmt.Fprintf(&b, "  - %s\n", filepath.Base(t.TraceFile))
+			label := watcher.MaskedName(t.TraceFile)
+			if t.URI != "" {
+				label = t.URI + " (" + label + ")"
+			}
+			if t.RunID != "" {
+				label += ", run " + t.RunID
+			}
+			fmt.Fprintf(&b, "  - %s\n", label)
 		}
 		b.WriteString("\n")
 	}
@@ -556,7 +579,7 @@ func traceNotFoundMessage(store *watcher.Store, method, rawURL, runID string, st
 	b.WriteString("  2. XDebug did not trace this request: xdebug.mode must include trace and xdebug.start_with_request must be trigger or yes. In FrankenPHP worker mode, per-request triggers are ignored.\n")
 	b.WriteString("  3. The trace file name does not carry the run id: the id travels in the query string, so xdebug.trace_output_name must contain %R (e.g. trace.%c.%R.%u).\n")
 	if p, pending := store.PendingRun(runID); pending {
-		fmt.Fprintf(&b, "  4. The trace of this run is still being ingested (%s, %s, %.1f MB): fetch it later with get_last_trace run_id=%s.\n", filepath.Base(p.Path), p.State, float64(p.Size)/(1<<20), runID)
+		fmt.Fprintf(&b, "  4. The trace of this run is still being ingested (%s, %s, %.1f MB): fetch it later with get_last_trace run_id=%s.\n", watcher.MaskedName(p.Path), p.State, float64(p.Size)/(1<<20), runID)
 	} else {
 		b.WriteString("  4. The trace is large and still being written or parsed: check list_traces again in a moment.\n")
 	}

@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/drkilla/legacy-map/internal/redact"
 )
 
 var xdebugTriggerParam = regexp.MustCompile(`^XDEBUG_(TRACE|TRIGGER|SESSION|SESSION_START|PROFILE)=`)
@@ -99,4 +101,23 @@ func DetectURIFromFilename(path string) (method, uri string) {
 		uri += "?" + strings.Join(query, "&")
 	}
 	return "", uri
+}
+
+var uriSeparators = strings.NewReplacer("/", "_", "?", "_", "&", "_")
+
+func MaskedName(path string) string {
+	base := filepath.Base(path)
+	parts := strings.Split(base, ".")
+	for i, part := range parts {
+		if strings.HasPrefix(part, "_") {
+			_, uri := DetectURIFromFilename(base)
+			parts[i] = uriSeparators.Replace(redact.URI(uri))
+			return strings.Join(parts, ".")
+		}
+	}
+	return base
+}
+
+func MaskedPath(path string) string {
+	return filepath.Join(filepath.Dir(path), MaskedName(path))
 }

@@ -287,3 +287,51 @@ func TestWatcher_UnreadableTraceStaysReportedAsFailed(t *testing.T) {
 		t.Fatalf("an unreadable trace should stay reported as failed with its error, got %+v", pending)
 	}
 }
+
+func TestMaskedName(t *testing.T) {
+	cases := map[string]string{
+		"/traces/trace.1._api_badges_RFID-04A1B2C3D4E5F6_scan_XDEBUG_TRACE=lm-0123456789abcdef.1790500000.000001.xt": "trace.1._api_badges_RFID-[REDACTED]_scan.1790500000.000001.xt",
+		"trace.1._catalog_prices_lines=1900000_token=abc123.1790500000.000001.xt":                                    "trace.1._catalog_prices_lines=1900000_token=[masked].1790500000.000001.xt",
+		"trace.1._big.1.2.xt":                            "trace.1._big.1.2.xt",
+		"trace.4013607337.xt":                            "trace.4013607337.xt",
+		"/a/.legacy-map/artifacts/0123456789abcdef.json": "0123456789abcdef.json",
+	}
+	for in, want := range cases {
+		if got := MaskedName(in); got != want {
+			t.Errorf("MaskedName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWatcher_TraceNamesAndErrorsHideURIIdentifiers(t *testing.T) {
+	dir := t.TempDir()
+	w := runWatcher(t, Config{Dir: dir, BufferSize: 5, StallTimeout: 500 * time.Millisecond})
+	time.Sleep(200 * time.Millisecond)
+
+	lines := fixtureLines(t)
+	os.WriteFile(filepath.Join(dir, "trace.1._api_badges_RFID-04A1B2C3D4E5F6_scan.1790500000.000001.xt"), []byte(strings.Join(lines[:len(lines)-1], "\n")+"\n"), 0644)
+	broken := append(append([]string(nil), lines[:3]...), "garbage", lines[len(lines)-1])
+	os.WriteFile(filepath.Join(dir, "trace.1._api_badges_RFID-9F8E7D6C5B4A39_scan.1790500000.000002.xt"), []byte(strings.Join(broken, "\n")+"\n"), 0644)
+
+	failed := func() *PendingIngest {
+		for _, p := range w.Store().Pending() {
+			if p.State == "failed" {
+				return &p
+			}
+		}
+		return nil
+	}
+	if !waitFor(t, 5*time.Second, func() bool { return w.Store().Count() == 1 && failed() != nil }) {
+		t.Fatalf("expected one partial snapshot and one failed ingestion, got %d trace(s), pending %+v", w.Store().Count(), w.Store().Pending())
+	}
+	r := w.Store().Last(1)[0]
+	if !r.Incomplete {
+		t.Fatalf("expected a partial snapshot, got %+v", r)
+	}
+	if strings.Contains(r.TraceFile, "04A1B2C3D4E5F6") || strings.Contains(r.URI, "04A1B2C3D4E5F6") {
+		t.Errorf("partial snapshot leaks the identifier of its URI: trace_file=%q uri=%q", r.TraceFile, r.URI)
+	}
+	if e := failed().Error; e == "" || strings.Contains(e, "9F8E7D6C5B4A39") {
+		t.Errorf("failed ingestion error should be reported without the identifier of its URI, got %q", e)
+	}
+}
