@@ -24,16 +24,29 @@ import (
 // NewServer creates an MCP server wired to the given trace store.
 // httpTimeout is the default HTTP timeout for trigger_trace (in seconds).
 // version is the legacy-map binary version reported to MCP clients.
-func NewServer(store *watcher.Store, httpTimeout int, version string) *server.MCPServer {
-	if version == "" {
-		version = "dev"
+type Options struct {
+	HTTPTimeout int
+	Version     string
+	IngestWait  time.Duration
+}
+
+func NewServer(store *watcher.Store, opts Options) *server.MCPServer {
+	if opts.Version == "" {
+		opts.Version = "dev"
 	}
-	s := server.NewMCPServer("legacy-map", version)
+	if opts.IngestWait <= 0 {
+		opts.IngestWait = 5 * time.Minute
+	}
+	s := server.NewMCPServer("legacy-map", opts.Version)
 
 	s.AddTool(toolGetLastTrace(), handleGetLastTrace(store))
 	s.AddTool(toolGetTraceByURI(), handleGetTraceByURI(store))
 	s.AddTool(toolListTraces(), handleListTraces(store))
-	s.AddTool(toolTriggerTrace(), handleTriggerTrace(store, httpTimeout))
+	s.AddTool(toolTriggerTrace(), handleTriggerTraceWith(store, triggerConfig{
+		defaultTimeout: opts.HTTPTimeout,
+		traceWait:      15 * time.Second,
+		ingestWait:     opts.IngestWait,
+	}))
 
 	return s
 }
@@ -176,6 +189,9 @@ func handleGetLastTrace(store *watcher.Store) server.ToolHandlerFunc {
 
 		traces := store.Last(n)
 		if len(traces) == 0 {
+			if pending := store.Pending(); len(pending) > 0 {
+				return textResult("No trace ready yet. " + describePending(pending)), nil
+			}
 			return textResult("No traces available. Trigger a request with ?XDEBUG_TRACE=1 or use trigger_trace to capture one."), nil
 		}
 
@@ -234,11 +250,14 @@ func handleGetTraceByURI(store *watcher.Store) server.ToolHandlerFunc {
 func handleListTraces(store *watcher.Store) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		all := store.All()
-		if len(all) == 0 {
+		pending := store.Pending()
+		if len(all) == 0 && len(pending) == 0 {
 			return textResult("No traces available."), nil
 		}
 
 		type traceSummary struct {
+			Status        string  `json:"status"`
+			RunID         string  `json:"run_id,omitempty"`
 			Timestamp     string  `json:"timestamp"`
 			HTTPMethod    string  `json:"http_method,omitempty"`
 			URI           string  `json:"uri,omitempty"`
@@ -247,10 +266,40 @@ func handleListTraces(store *watcher.Store) server.ToolHandlerFunc {
 			DurationMs    float64 `json:"duration_ms"`
 			TraceFile     string  `json:"trace_file"`
 		}
+		type pendingSummary struct {
+			Status    string `json:"status"`
+			RunID     string `json:"run_id,omitempty"`
+			State     string `json:"state"`
+			SizeBytes int64  `json:"size_bytes"`
+			SinceSec  int    `json:"since_s"`
+			Error     string `json:"error,omitempty"`
+			TraceFile string `json:"trace_file"`
+		}
 
-		summaries := make([]traceSummary, len(all))
-		for i, t := range all {
-			summaries[i] = traceSummary{
+		summaries := make([]any, 0, len(all)+len(pending))
+		for _, p := range pending {
+			status := "ingesting"
+			if p.State == "failed" {
+				status = "failed"
+			}
+			summaries = append(summaries, pendingSummary{
+				Status:    status,
+				RunID:     p.RunID,
+				State:     p.State,
+				SizeBytes: p.Size,
+				SinceSec:  int(time.Since(p.Since).Seconds()),
+				Error:     p.Error,
+				TraceFile: p.Path,
+			})
+		}
+		for _, t := range all {
+			status := "ready"
+			if t.Incomplete {
+				status = "incomplete"
+			}
+			summaries = append(summaries, traceSummary{
+				Status:        status,
+				RunID:         t.RunID,
 				Timestamp:     t.Timestamp,
 				HTTPMethod:    t.HTTPMethod,
 				URI:           t.URI,
@@ -258,11 +307,24 @@ func handleListTraces(store *watcher.Store) server.ToolHandlerFunc {
 				FilteredCalls: t.FilteredCalls,
 				DurationMs:    t.DurationMs,
 				TraceFile:     t.TraceFile,
-			}
+			})
 		}
 
 		return jsonResult(summaries)
 	}
+}
+
+func describePending(pending []watcher.PendingIngest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d trace file(s) being ingested:", len(pending))
+	for _, p := range pending {
+		fmt.Fprintf(&b, "\n  - %s (%.1f MB, %s for %ds", filepath.Base(p.Path), float64(p.Size)/(1<<20), p.State, int(time.Since(p.Since).Seconds()))
+		if p.Error != "" {
+			fmt.Fprintf(&b, ": %s", p.Error)
+		}
+		b.WriteString(")")
+	}
+	return b.String()
 }
 
 func newRunID() string {
@@ -273,7 +335,18 @@ func newRunID() string {
 	return "lm-" + hex.EncodeToString(b)
 }
 
+type triggerConfig struct {
+	defaultTimeout int
+	traceWait      time.Duration
+	ingestWait     time.Duration
+}
+
 func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHandlerFunc {
+	return handleTriggerTraceWith(store, triggerConfig{defaultTimeout: defaultTimeout, traceWait: 15 * time.Second, ingestWait: 5 * time.Minute})
+}
+
+func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.ToolHandlerFunc {
+	defaultTimeout := cfg.defaultTimeout
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		rawURL, err := req.RequireString("url")
 		if err != nil {
@@ -337,14 +410,19 @@ func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHan
 			resp.Body.Close()
 		}
 
-		waitDuration := 15 * time.Second
-		if httpTimedOut {
-			waitDuration = 5 * time.Second
-		}
+		waitDuration := cfg.traceWait
 		waitCtx, cancel := context.WithTimeout(ctx, waitDuration)
 		defer cancel()
 
 		trace, ok := store.WaitForRun(waitCtx, runID)
+		if !ok && ctx.Err() == nil {
+			if _, pending := store.PendingRun(runID); pending {
+				ingestCtx, cancelIngest := context.WithTimeout(ctx, cfg.ingestWait)
+				defer cancelIngest()
+				trace, ok = store.WaitForRun(ingestCtx, runID)
+				waitDuration += cfg.ingestWait
+			}
+		}
 		if !ok {
 			return textResult(traceNotFoundMessage(store, method, rawURL, runID, statusCode, httpTimedOut, timeout, waitDuration, countBefore)), nil
 		}
@@ -404,7 +482,11 @@ func traceNotFoundMessage(store *watcher.Store, method, rawURL, runID string, st
 	fmt.Fprintf(&b, "  1. The PHP process writes its traces elsewhere: another compose stack or worktree, or a volume that does not map xdebug.output_dir to %s. A stack with its own trace directory needs its own `legacy-map serve <that directory>`.\n", dir)
 	b.WriteString("  2. XDebug did not trace this request: xdebug.mode must include trace and xdebug.start_with_request must be trigger or yes. In FrankenPHP worker mode, per-request triggers are ignored.\n")
 	b.WriteString("  3. The trace file name does not carry the run id: the id travels in the query string, so xdebug.trace_output_name must contain %R (e.g. trace.%c.%R.%u).\n")
-	b.WriteString("  4. The trace is large and still being written or parsed: check list_traces again in a moment.\n")
+	if p, pending := store.PendingRun(runID); pending {
+		fmt.Fprintf(&b, "  4. The trace of this run is still being ingested (%s, %s, %.1f MB): fetch it later with get_last_trace run_id=%s.\n", filepath.Base(p.Path), p.State, float64(p.Size)/(1<<20), runID)
+	} else {
+		b.WriteString("  4. The trace is large and still being written or parsed: check list_traces again in a moment.\n")
+	}
 	if httpTimedOut {
 		fmt.Fprintf(&b, "  5. The HTTP call was cut after %ds: retry with timeout=%d or start the server with --http-timeout=%d.\n", timeout, timeout*2, timeout*2)
 	}

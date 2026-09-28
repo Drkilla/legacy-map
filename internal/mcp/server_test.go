@@ -153,3 +153,53 @@ func TestGetLastTrace_ByRunID(t *testing.T) {
 		t.Fatalf("expected a message naming the missing run, got %s", out)
 	}
 }
+
+func TestListTraces_ShowsIngestionInProgress(t *testing.T) {
+	dir := t.TempDir()
+	w := startWatcher(t, dir)
+	lines := strings.Split(string(fixtureTrace(t)), "\n")
+	os.WriteFile(filepath.Join(dir, "trace.1._big_XDEBUG_TRACE=lm-00000000000000cc.1790500000.000001.xt"), []byte(strings.Join(lines[:6], "\n")+"\n"), 0644)
+	time.Sleep(700 * time.Millisecond)
+
+	out := callTool(t, handleListTraces(w.Store()), context.Background(), map[string]any{})
+	if !strings.Contains(out, `"status":"ingesting"`) || !strings.Contains(out, "lm-00000000000000cc") {
+		t.Fatalf("list_traces should show the trace being ingested, got: %s", out)
+	}
+}
+
+func TestTriggerTrace_KeepsWaitingWhileItsTraceIsBeingIngested(t *testing.T) {
+	dir := t.TempDir()
+	w := startWatcher(t, dir)
+	lines := strings.Split(strings.TrimRight(string(fixtureTrace(t)), "\n"), "\n")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		name := filepath.Join(dir, "trace.1._slow_XDEBUG_TRACE="+r.URL.Query().Get("XDEBUG_TRACE")+".1790500000.000001.xt")
+		go func() {
+			f, err := os.Create(name)
+			if err != nil {
+				return
+			}
+			defer f.Close()
+			for _, l := range lines {
+				f.WriteString(l + "\n")
+				time.Sleep(2 * time.Second / time.Duration(len(lines)))
+			}
+		}()
+	}))
+	defer srv.Close()
+
+	h := handleTriggerTraceWith(w.Store(), triggerConfig{defaultTimeout: 5, traceWait: 700 * time.Millisecond, ingestWait: 10 * time.Second})
+	out := callTool(t, h, context.Background(), map[string]any{"url": srv.URL + "/slow"})
+	if !strings.Contains(out, `"run_id":"lm-`) || !strings.Contains(out, `"call_tree"`) {
+		t.Fatalf("expected the trace once its ingestion finished, got: %s", out)
+	}
+}
+
+func TestGetLastTrace_EmptyStoreMentionsIngestionInProgress(t *testing.T) {
+	store := watcher.NewStore(5)
+	store.SetPending(watcher.PendingIngest{Path: "/traces/trace.1._big.1.2.xt", Size: 580 << 20, State: "writing"})
+	out := callTool(t, handleGetLastTrace(store), context.Background(), map[string]any{})
+	if !strings.Contains(out, "trace.1._big.1.2.xt") || !strings.Contains(out, "writing") {
+		t.Fatalf("expected the pending ingestion to be reported, got: %s", out)
+	}
+}

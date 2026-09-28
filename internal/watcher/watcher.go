@@ -2,9 +2,11 @@ package watcher
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,24 +17,35 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// Config holds watcher configuration.
 type Config struct {
-	Dir          string
-	BufferSize   int
-	Filter       *filter.Config
-	PathPrefix   string
-	BuildOptions *calltree.BuildOptions
+	Dir                 string
+	BufferSize          int
+	Filter              *filter.Config
+	PathPrefix          string
+	BuildOptions        *calltree.BuildOptions
+	StallTimeout        time.Duration
+	GzipSettle          time.Duration
+	PollInterval        time.Duration
+	MaxConcurrentParses int
 }
 
-// Watcher watches a directory for new .xt/.xt.gz files and processes them.
+type fileState struct {
+	running bool
+	dirty   bool
+	size    int64
+	modTime time.Time
+}
+
 type Watcher struct {
 	cfg      Config
 	store    *Store
 	done     chan struct{}
 	stopOnce sync.Once
+	mu       sync.Mutex
+	files    map[string]*fileState
+	parseSem chan struct{}
 }
 
-// New creates a new Watcher.
 func New(cfg Config) *Watcher {
 	if cfg.BufferSize <= 0 {
 		cfg.BufferSize = 20
@@ -40,21 +53,33 @@ func New(cfg Config) *Watcher {
 	if cfg.Filter == nil {
 		cfg.Filter = filter.NewDefaultConfig()
 	}
+	if cfg.StallTimeout <= 0 {
+		cfg.StallTimeout = 10 * time.Second
+	}
+	if cfg.GzipSettle <= 0 {
+		cfg.GzipSettle = 2 * time.Second
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 200 * time.Millisecond
+	}
+	if cfg.MaxConcurrentParses <= 0 {
+		cfg.MaxConcurrentParses = 2
+	}
 	store := NewStore(cfg.BufferSize)
 	store.sourceDir = cfg.Dir
 	return &Watcher{
-		cfg:   cfg,
-		store: store,
-		done:  make(chan struct{}),
+		cfg:      cfg,
+		store:    store,
+		done:     make(chan struct{}),
+		files:    map[string]*fileState{},
+		parseSem: make(chan struct{}, cfg.MaxConcurrentParses),
 	}
 }
 
-// Store returns the underlying trace store (for MCP server to read from).
 func (w *Watcher) Store() *Store {
 	return w.store
 }
 
-// Run starts watching the directory. It blocks until Stop is called or an error occurs.
 func (w *Watcher) Run() error {
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -68,8 +93,7 @@ func (w *Watcher) Run() error {
 
 	log.Printf("👀 Watching %s for .xt/.xt.gz files (buffer: %d)", w.cfg.Dir, w.cfg.BufferSize)
 
-	// Process any existing trace files on startup
-	w.processExisting()
+	go w.processExisting()
 
 	for {
 		select {
@@ -77,8 +101,8 @@ func (w *Watcher) Run() error {
 			if !ok {
 				return nil
 			}
-			if event.Has(fsnotify.Create) && isTraceFile(event.Name) {
-				w.handleNewFile(event.Name)
+			if isTraceFile(event.Name) && (event.Has(fsnotify.Create) || event.Has(fsnotify.Write)) {
+				w.schedule(event.Name)
 			}
 		case err, ok := <-fsw.Errors:
 			if !ok {
@@ -91,136 +115,183 @@ func (w *Watcher) Run() error {
 	}
 }
 
-// Stop signals the watcher to stop. Safe to call multiple times.
 func (w *Watcher) Stop() {
 	w.stopOnce.Do(func() {
 		close(w.done)
 	})
 }
 
-// isTraceFile reports whether a path looks like an XDebug trace file.
 func isTraceFile(path string) bool {
 	return strings.HasSuffix(path, ".xt") || strings.HasSuffix(path, ".xt.gz")
 }
 
-// processExisting processes trace files already present in the directory.
 func (w *Watcher) processExisting() {
+	type existing struct {
+		path    string
+		modTime time.Time
+	}
+	var files []existing
 	for _, pattern := range []string{"*.xt", "*.xt.gz"} {
 		matches, err := filepath.Glob(filepath.Join(w.cfg.Dir, pattern))
 		if err != nil {
 			continue
 		}
 		for _, path := range matches {
-			w.processFile(path)
+			if info, err := os.Stat(path); err == nil {
+				files = append(files, existing{path, info.ModTime()})
+			}
 		}
 	}
+	sort.Slice(files, func(i, j int) bool { return files[i].modTime.Before(files[j].modTime) })
+	for _, f := range files {
+		w.schedule(f.path)
+	}
 }
 
-// handleNewFile processes a newly created file in a goroutine.
-func (w *Watcher) handleNewFile(path string) {
-	go w.handleFile(path)
-}
-
-// handleFile waits for the file to be complete, then processes it.
-func (w *Watcher) handleFile(path string) {
-	if !w.waitForComplete(path, 10*time.Second) {
-		log.Printf("⚠ Timeout waiting for %s to complete", filepath.Base(path))
+func (w *Watcher) schedule(path string) {
+	w.mu.Lock()
+	st := w.files[path]
+	if st == nil {
+		st = &fileState{}
+		w.files[path] = st
+	}
+	if st.running {
+		st.dirty = true
+		w.mu.Unlock()
 		return
 	}
-	w.processFile(path)
+	st.running = true
+	st.dirty = false
+	w.mu.Unlock()
+	go w.ingestLoop(path, st)
 }
 
-// waitForComplete waits until the file contains "TRACE END" or its size
-// stabilizes for 500ms, up to a maximum timeout.
-func (w *Watcher) waitForComplete(path string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	var lastSize int64 = -1
-	stableAt := time.Time{}
+func (w *Watcher) ingestLoop(path string, st *fileState) {
+	failed := false
+	for {
+		info, complete, ok := w.waitReady(path)
+		if !ok {
+			w.mu.Lock()
+			delete(w.files, path)
+			w.mu.Unlock()
+			w.store.ClearPending(path)
+			return
+		}
 
-	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		unchanged := info.Size() == st.size && info.ModTime().Equal(st.modTime)
+		w.mu.Unlock()
+		if !unchanged {
+			failed = !w.ingest(path, info, complete, st)
+		}
+
+		w.mu.Lock()
+		if st.dirty {
+			st.dirty = false
+			w.mu.Unlock()
+			continue
+		}
+		st.running = false
+		w.mu.Unlock()
+		if !failed {
+			w.store.ClearPending(path)
+		}
+		return
+	}
+}
+
+func (w *Watcher) waitReady(path string) (os.FileInfo, bool, bool) {
+	gz := strings.HasSuffix(path, ".gz")
+	var lastSize int64 = -1
+	lastChange := time.Now()
+	for {
+		select {
+		case <-w.done:
+			return nil, false, false
+		default:
+		}
+
 		info, err := os.Stat(path)
 		if err != nil {
-			time.Sleep(100 * time.Millisecond)
+			if os.IsNotExist(err) {
+				return nil, false, false
+			}
+			time.Sleep(w.cfg.PollInterval)
 			continue
 		}
 
-		currentSize := info.Size()
+		size := info.Size()
+		if size != lastSize {
+			lastSize = size
+			lastChange = time.Now()
+		}
+		w.store.SetPending(PendingIngest{Path: path, RunID: RunIDFromFilename(path), Size: size, State: "writing"})
 
-		// Check for TRACE END in the last bytes (raw .xt only — the tail of
-		// a gzip file is compressed, so .gz relies on size stability below)
-		if currentSize > 50 && !strings.HasSuffix(path, ".gz") {
-			f, err := os.Open(path)
-			if err == nil {
-				buf := make([]byte, 50)
-				n, _ := f.ReadAt(buf, currentSize-50)
-				f.Close()
-				if n > 0 && strings.Contains(string(buf[:n]), "TRACE END") {
-					return true
-				}
+		if size > 0 {
+			if !gz && hasTraceEnd(path, size) {
+				return info, true, true
+			}
+			if gz && time.Since(lastChange) >= w.cfg.GzipSettle {
+				return info, true, true
+			}
+			if !gz && time.Since(lastChange) >= w.cfg.StallTimeout {
+				return info, false, true
 			}
 		}
-
-		// Check size stability
-		if currentSize == lastSize {
-			if stableAt.IsZero() {
-				stableAt = time.Now()
-			} else if time.Since(stableAt) > 500*time.Millisecond {
-				return true
-			}
-		} else {
-			lastSize = currentSize
-			stableAt = time.Time{}
-		}
-
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(w.cfg.PollInterval)
 	}
-	return false
 }
 
-// processFile parses a trace file and adds the result to the store.
-func (w *Watcher) processFile(path string) {
-	start := time.Now()
-
-	f, err := parser.OpenTraceFile(path)
+func hasTraceEnd(path string, size int64) bool {
+	f, err := os.Open(path)
 	if err != nil {
-		log.Printf("✗ Open error %s: %v", filepath.Base(path), err)
-		return
+		return false
 	}
 	defer f.Close()
+	n := int64(128)
+	if size < n {
+		n = size
+	}
+	buf := make([]byte, n)
+	read, err := f.ReadAt(buf, size-n)
+	if err != nil && err != io.EOF {
+		return false
+	}
+	return strings.Contains(string(buf[:read]), "TRACE END")
+}
 
-	var totalRaw int
-	var kept []parser.TraceEntry
-	keptFunctions := make(map[int]bool)
-	keeper := w.cfg.Filter.NewStreamKeeper()
+func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileState) bool {
+	w.parseSem <- struct{}{}
+	defer func() { <-w.parseSem }()
 
-	err = parser.ParseStream(f, func(e parser.TraceEntry) error {
-		if e.IsEntry {
-			totalRaw++
-			if keeper.Keep(e) {
-				keptFunctions[e.FunctionNr] = true
-				kept = append(kept, e)
-			}
-		} else {
-			if keptFunctions[e.FunctionNr] {
-				kept = append(kept, e)
-			}
-		}
-		return nil
-	})
+	runID := RunIDFromFilename(path)
+	w.store.SetPending(PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "parsing"})
+
+	start := time.Now()
+	traceStart, _ := parser.ReadTraceStart(path)
+	result, err := calltree.ParseTraceFile(path, w.cfg.Filter, w.cfg.PathPrefix, w.cfg.BuildOptions)
 	if err != nil {
 		log.Printf("✗ Parse error %s: %v", filepath.Base(path), err)
-		return
+		w.store.SetPending(PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "failed", Error: err.Error()})
+		w.mu.Lock()
+		st.size, st.modTime = info.Size(), info.ModTime()
+		w.mu.Unlock()
+		return false
 	}
 
-	result := calltree.BuildFromFiltered(kept, w.cfg.Filter, totalRaw, w.cfg.PathPrefix, w.cfg.BuildOptions)
-	result.TraceFile = path
-	result.Timestamp = time.Now().Format(time.RFC3339)
+	result.Timestamp = info.ModTime().Format(time.RFC3339)
 	result.HTTPMethod, result.URI = DetectURIFromFilename(path)
-	result.RunID = RunIDFromFilename(path)
+	result.RunID = runID
+	if !complete {
+		result.Incomplete = true
+		result.Warnings = append(result.Warnings, "no TRACE END: the file is still held open by a long-lived PHP process (FrankenPHP worker, daemon) or the process died; this is a partial snapshot")
+	}
 
-	w.store.Add(result)
+	w.store.Put(result, path+"|"+traceStart, info.ModTime())
+	w.mu.Lock()
+	st.size, st.modTime = info.Size(), info.ModTime()
+	w.mu.Unlock()
 
-	dur := time.Since(start)
 	method := result.HTTPMethod
 	if method == "" {
 		method = "???"
@@ -229,7 +300,7 @@ func (w *Watcher) processFile(path string) {
 	if uri == "" {
 		uri = filepath.Base(path)
 	}
-
 	log.Printf("✓ Trace parsed: %s %s — %d app calls (filtered from %d) in %s",
-		method, uri, result.FilteredCalls, result.TotalCalls, dur.Round(time.Millisecond))
+		method, uri, result.FilteredCalls, result.TotalCalls, time.Since(start).Round(time.Millisecond))
+	return true
 }

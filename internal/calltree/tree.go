@@ -42,6 +42,8 @@ type TraceResult struct {
 	TotalCalls    int           `json:"total_calls_raw"`
 	FilteredCalls int           `json:"total_calls_filtered"`
 	DurationMs    float64       `json:"duration_ms"`
+	Incomplete    bool          `json:"incomplete,omitempty"`
+	Warnings      []string      `json:"warnings,omitempty"`
 	CallTree      *CallNode     `json:"call_tree"`
 	ServicesUsed  []ServiceInfo `json:"services_involved"`
 }

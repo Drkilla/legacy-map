@@ -252,3 +252,22 @@ func parseLine(line string) (TraceEntry, error) {
 
 	return e, nil
 }
+
+func ReadTraceStart(path string) (string, error) {
+	f, err := OpenTraceFile(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 4096), maxScanBufferSize)
+	for i := 0; i < 3 && scanner.Scan(); i++ {
+		if line := scanner.Text(); strings.HasPrefix(line, "TRACE START") {
+			return line, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
+}

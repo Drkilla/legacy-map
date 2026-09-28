@@ -14,7 +14,6 @@ import (
 	"github.com/drkilla/legacy-map/internal/filter"
 	"github.com/drkilla/legacy-map/internal/format"
 	mcpserver "github.com/drkilla/legacy-map/internal/mcp"
-	"github.com/drkilla/legacy-map/internal/parser"
 	"github.com/drkilla/legacy-map/internal/watcher"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
@@ -58,6 +57,8 @@ var (
 	flagNoCollapse  bool
 	flagPreset      string
 	flagFormat      string
+	flagIngestWait  int
+	flagStall       int
 )
 
 func init() {
@@ -87,10 +88,14 @@ func init() {
 	for _, cmd := range []*cobra.Command{watchCmd, serveCmd} {
 		cmd.Flags().IntVar(&flagBufferSize, "buffer-size", 20,
 			"Number of recent traces to keep in memory")
+		cmd.Flags().IntVar(&flagStall, "stall-timeout", 10,
+			"Seconds without growth after which a trace with no TRACE END is ingested as a partial snapshot")
 	}
 
 	serveCmd.Flags().IntVar(&flagHTTPTimeout, "http-timeout", 30,
 		"Default HTTP timeout in seconds for trigger_trace MCP tool")
+	serveCmd.Flags().IntVar(&flagIngestWait, "ingest-wait", 300,
+		"Seconds trigger_trace keeps waiting while the trace of its run is still being written or parsed")
 
 	rootCmd.AddCommand(parseCmd)
 	rootCmd.AddCommand(watchCmd)
@@ -109,39 +114,11 @@ func Execute() {
 	}
 }
 
-// parseTraceFile runs the full parse+filter+build pipeline on a trace file.
 func parseTraceFile(path string, cfg *filter.Config, opts *calltree.BuildOptions) (*calltree.TraceResult, error) {
-	f, err := parser.OpenTraceFile(path)
+	result, err := calltree.ParseTraceFile(path, cfg, flagPathPrefix, opts)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	var totalRaw int
-	var kept []parser.TraceEntry
-	keptFunctions := make(map[int]bool)
-	keeper := cfg.NewStreamKeeper()
-
-	err = parser.ParseStream(f, func(e parser.TraceEntry) error {
-		if e.IsEntry {
-			totalRaw++
-			if keeper.Keep(e) {
-				keptFunctions[e.FunctionNr] = true
-				kept = append(kept, e)
-			}
-		} else {
-			if keptFunctions[e.FunctionNr] {
-				kept = append(kept, e)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-
-	result := calltree.BuildFromFiltered(kept, cfg, totalRaw, flagPathPrefix, opts)
-	result.TraceFile = path
 	result.Timestamp = time.Now().Format(time.RFC3339)
 	result.HTTPMethod, result.URI = watcher.DetectURIFromFilename(path)
 	result.RunID = watcher.RunIDFromFilename(path)
@@ -220,6 +197,7 @@ func runWatch(cmd *cobra.Command, args []string) error {
 		Filter:       cfg,
 		PathPrefix:   flagPathPrefix,
 		BuildOptions: buildOptions(),
+		StallTimeout: time.Duration(flagStall) * time.Second,
 	})
 
 	sigCh := make(chan os.Signal, 1)
@@ -255,6 +233,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		Filter:       cfg,
 		PathPrefix:   flagPathPrefix,
 		BuildOptions: serveOpts,
+		StallTimeout: time.Duration(flagStall) * time.Second,
 	})
 
 	log.SetOutput(os.Stderr) // Keep log output on stderr, stdio is for MCP
@@ -268,7 +247,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}()
 
 	// Create and start MCP server on stdio
-	mcpSrv := mcpserver.NewServer(w.Store(), flagHTTPTimeout, rootCmd.Version)
+	mcpSrv := mcpserver.NewServer(w.Store(), mcpserver.Options{
+		HTTPTimeout: flagHTTPTimeout,
+		Version:     rootCmd.Version,
+		IngestWait:  time.Duration(flagIngestWait) * time.Second,
+	})
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
