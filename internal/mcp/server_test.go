@@ -2,11 +2,17 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/drkilla/legacy-map/internal/calltree"
 	"github.com/drkilla/legacy-map/internal/watcher"
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -48,5 +54,102 @@ func TestTriggerTrace_DoesNotSendUselessHeaderTrigger(t *testing.T) {
 	}
 	if c, err := got.Cookie("XDEBUG_TRACE"); err != nil || c.Value == "" {
 		t.Fatal("expected XDEBUG_TRACE cookie trigger")
+	}
+}
+
+func fixtureTrace(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "simple.xt"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	return data
+}
+
+func startWatcher(t *testing.T, dir string) *watcher.Watcher {
+	t.Helper()
+	w := watcher.New(watcher.Config{Dir: dir, BufferSize: 10, PathPrefix: "/var/www/app/"})
+	go w.Run()
+	t.Cleanup(w.Stop)
+	time.Sleep(200 * time.Millisecond)
+	return w
+}
+
+func TestTriggerTrace_ReturnsTheTraceOfItsOwnRequest(t *testing.T) {
+	dir := t.TempDir()
+	w := startWatcher(t, dir)
+	trace := fixtureTrace(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		name := "trace.2947952957._cart_7_items_2_XDEBUG_TRACE=" + r.URL.Query().Get("XDEBUG_TRACE") + ".1790587807.000001.xt"
+		if err := os.WriteFile(filepath.Join(dir, name), trace, 0644); err != nil {
+			t.Errorf("write trace: %v", err)
+		}
+		time.Sleep(1500 * time.Millisecond)
+		decoy := filepath.Join(dir, "trace.2947952957._ping_background=1.1790587808.692504.xt")
+		if err := os.WriteFile(decoy, trace, 0644); err != nil {
+			t.Errorf("write decoy: %v", err)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer srv.Close()
+
+	out := callTool(t, handleTriggerTrace(w.Store(), 5), context.Background(), map[string]any{"url": srv.URL + "/cart/7/items/2", "method": "DELETE"})
+
+	var res struct {
+		RunID string `json:"run_id"`
+		Trace struct {
+			TraceFile string `json:"trace_file"`
+			URI       string `json:"uri"`
+		} `json:"trace"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("expected a JSON trace result, got: %s", out)
+	}
+	if strings.Contains(res.Trace.TraceFile, "background") {
+		t.Fatalf("trigger_trace returned the concurrent request's trace: %s", res.Trace.TraceFile)
+	}
+	if res.RunID == "" || !strings.Contains(res.Trace.TraceFile, res.RunID) {
+		t.Fatalf("expected the trace file to carry run id %q, got %s", res.RunID, res.Trace.TraceFile)
+	}
+	if res.Trace.URI != "/cart/7/items/2" {
+		t.Fatalf("uri = %q", res.Trace.URI)
+	}
+}
+
+func TestTriggerTrace_FailureNamesWatchedDirAndRunID(t *testing.T) {
+	dir := t.TempDir()
+	w := startWatcher(t, dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	out := callTool(t, handleTriggerTrace(w.Store(), 5), ctx, map[string]any{"url": srv.URL + "/ping"})
+
+	if !strings.Contains(out, dir) {
+		t.Fatalf("failure message should name the watched directory %s, got:\n%s", dir, out)
+	}
+	if !regexp.MustCompile(`lm-[0-9a-f]{16}`).MatchString(out) {
+		t.Fatalf("failure message should give the run id, got:\n%s", out)
+	}
+	if !strings.Contains(out, "%R") {
+		t.Fatalf("failure message should mention the %%R requirement, got:\n%s", out)
+	}
+}
+
+func TestGetLastTrace_ByRunID(t *testing.T) {
+	store := watcher.NewStore(5)
+	store.Add(&calltree.TraceResult{TraceFile: "a.xt", RunID: "lm-00000000000000aa"})
+	store.Add(&calltree.TraceResult{TraceFile: "b.xt"})
+
+	out := callTool(t, handleGetLastTrace(store), context.Background(), map[string]any{"run_id": "lm-00000000000000aa"})
+	if !strings.Contains(out, `"trace_file":"a.xt"`) || strings.Contains(out, `"trace_file":"b.xt"`) {
+		t.Fatalf("expected only the trace of the run, got %s", out)
+	}
+
+	out = callTool(t, handleGetLastTrace(store), context.Background(), map[string]any{"run_id": "lm-00000000000000bb"})
+	if !strings.Contains(out, "lm-00000000000000bb") {
+		t.Fatalf("expected a message naming the missing run, got %s", out)
 	}
 }

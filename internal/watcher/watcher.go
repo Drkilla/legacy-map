@@ -40,9 +40,11 @@ func New(cfg Config) *Watcher {
 	if cfg.Filter == nil {
 		cfg.Filter = filter.NewDefaultConfig()
 	}
+	store := NewStore(cfg.BufferSize)
+	store.sourceDir = cfg.Dir
 	return &Watcher{
 		cfg:   cfg,
-		store: NewStore(cfg.BufferSize),
+		store: store,
 		done:  make(chan struct{}),
 	}
 }
@@ -214,6 +216,7 @@ func (w *Watcher) processFile(path string) {
 	result.TraceFile = path
 	result.Timestamp = time.Now().Format(time.RFC3339)
 	result.HTTPMethod, result.URI = DetectURIFromFilename(path)
+	result.RunID = RunIDFromFilename(path)
 
 	w.store.Add(result)
 

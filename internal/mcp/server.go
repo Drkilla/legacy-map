@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -50,6 +53,10 @@ Use this after trigger_trace or to review recently captured traces.`,
 					"type":        "integer",
 					"description": "Number of traces to return (default: 1, max: 20)",
 					"default":     1,
+				},
+				"run_id": map[string]any{
+					"type":        "string",
+					"description": "Return only the trace of this run (run_id given by trigger_trace)",
 				},
 			},
 		},
@@ -106,6 +113,7 @@ USE THIS TOOL whenever the user asks:
 - any question about runtime behavior, execution flow, or what code is actually called
 
 This gives the REAL execution flow captured at runtime, not static code analysis.
+Each call gets a run id sent as the XDEBUG_TRACE trigger value; the returned trace is the one whose file name carries that id, never a trace of another request (xdebug.trace_output_name must contain %R).
 The result is filtered to show only application code (App\ namespace), with framework internals collapsed.
 
 Parameters:
@@ -151,6 +159,13 @@ Parameters:
 
 func handleGetLastTrace(store *watcher.Store) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if runID := req.GetString("run_id", ""); runID != "" {
+			if t := store.FindRun(runID); t != nil {
+				return jsonResult([]*calltree.TraceResult{t})
+			}
+			return textResult(fmt.Sprintf("No trace for run %s in memory yet. Traces of large requests can take a while to be written and parsed: call list_traces to see what is available.", runID)), nil
+		}
+
 		n := req.GetInt("n", 1)
 		if n < 1 {
 			n = 1
@@ -250,6 +265,14 @@ func handleListTraces(store *watcher.Store) server.ToolHandlerFunc {
 	}
 }
 
+func newRunID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("lm-%016x", time.Now().UnixNano())
+	}
+	return "lm-" + hex.EncodeToString(b)
+}
+
 func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		rawURL, err := req.RequireString("url")
@@ -257,8 +280,7 @@ func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHan
 			return nil, err
 		}
 
-		method := req.GetString("method", "GET")
-		method = strings.ToUpper(method)
+		method := strings.ToUpper(req.GetString("method", "GET"))
 		body := req.GetString("body", "")
 
 		timeout := req.GetInt("timeout", defaultTimeout)
@@ -266,62 +288,55 @@ func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHan
 			timeout = defaultTimeout
 		}
 
-		// Parse and add XDEBUG_TRACE trigger to URL
 		u, err := url.Parse(rawURL)
 		if err != nil {
 			return textResult(fmt.Sprintf("Invalid URL: %s", err)), nil
 		}
+		requestURI := u.RequestURI()
+		runID := newRunID()
 		q := u.Query()
-		q.Set("XDEBUG_TRACE", "1")
+		q.Set("XDEBUG_TRACE", runID)
 		u.RawQuery = q.Encode()
 
-		// Record store count before request
 		countBefore := store.Count()
 
-		// Build HTTP request
 		var bodyReader io.Reader
 		if body != "" {
 			bodyReader = strings.NewReader(body)
 		}
-		httpReq, err := http.NewRequest(method, u.String(), bodyReader)
+		httpReq, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 		if err != nil {
 			return textResult(fmt.Sprintf("Request creation error: %s", err)), nil
 		}
+		httpReq.AddCookie(&http.Cookie{Name: "XDEBUG_TRACE", Value: runID})
+		httpReq.Header.Set("X-Legacy-Map-Run", runID)
 
-		httpReq.AddCookie(&http.Cookie{Name: "XDEBUG_TRACE", Value: "1"})
-
-		// Add user headers
 		if args := req.GetArguments(); args != nil {
-			if headersRaw, ok := args["headers"]; ok {
-				if headersMap, ok := headersRaw.(map[string]any); ok {
-					for k, v := range headersMap {
-						if vs, ok := v.(string); ok {
-							httpReq.Header.Set(k, vs)
-						}
+			if headersMap, ok := args["headers"].(map[string]any); ok {
+				for k, v := range headersMap {
+					if vs, ok := v.(string); ok {
+						httpReq.Header.Set(k, vs)
 					}
 				}
 			}
 		}
 
-		// Execute HTTP request
 		client := &http.Client{Timeout: time.Duration(timeout) * time.Second}
 		resp, err := client.Do(httpReq)
 
 		httpTimedOut := false
 		statusCode := 0
 		if err != nil {
-			if isTimeoutError(err) {
-				httpTimedOut = true
-			} else {
-				return textResult(fmt.Sprintf("HTTP error: %s", err)), nil
+			if !isTimeoutError(err) {
+				return textResult(fmt.Sprintf("HTTP error on %s %s (run %s): %s", method, rawURL, runID, err)), nil
 			}
+			httpTimedOut = true
 		} else {
 			statusCode = resp.StatusCode
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
 
-		// Wait for trace to appear (max 15s, or 5s extra after HTTP timeout)
 		waitDuration := 15 * time.Second
 		if httpTimedOut {
 			waitDuration = 5 * time.Second
@@ -329,66 +344,71 @@ func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHan
 		waitCtx, cancel := context.WithTimeout(ctx, waitDuration)
 		defer cancel()
 
-		trace, ok := store.WaitForNew(waitCtx, countBefore)
-
-		// Enrich the trace with request context: the filename-based detection
-		// can't know the HTTP method, but trigger_trace does
-		if ok && trace != nil {
-			trace.HTTPMethod = method
-			if trace.URI == "" {
-				trace.URI = u.Path
-			}
-		}
-
-		if httpTimedOut && ok {
-			// HTTP timed out but trace was captured
-			type triggerResult struct {
-				HTTPStatus int                   `json:"http_status"`
-				Request    string                `json:"request"`
-				Warning    string                `json:"warning"`
-				Trace      *calltree.TraceResult `json:"trace"`
-			}
-			return jsonResult(triggerResult{
-				HTTPStatus: 0,
-				Request:    fmt.Sprintf("%s %s", method, rawURL),
-				Warning:    fmt.Sprintf("HTTP request timed out after %ds, but a trace was captured.", timeout),
-				Trace:      trace,
-			})
-		}
-
-		if httpTimedOut && !ok {
-			return textResult(fmt.Sprintf(
-				"HTTP request %s %s timed out after %ds and no trace was captured.\n\n"+
-					"Increase the timeout: use timeout=%d or start the server with --http-timeout=%d",
-				method, rawURL, timeout, timeout*2, timeout*2,
-			)), nil
-		}
-
+		trace, ok := store.WaitForRun(waitCtx, runID)
 		if !ok {
-			return textResult(fmt.Sprintf(
-				"Request %s %s returned status %d, but no XDebug trace was captured within %ds.\n\n"+
-					"Checklist:\n"+
-					"  - XDebug is installed and enabled (xdebug.mode=trace)\n"+
-					"  - xdebug.start_with_request=trigger is configured\n"+
-					"  - trace_output_dir points to the directory watched by legacy-map\n"+
-					"  - PHP was restarted after configuration changes",
-				method, rawURL, statusCode, int(waitDuration.Seconds()),
-			)), nil
+			return textResult(traceNotFoundMessage(store, method, rawURL, runID, statusCode, httpTimedOut, timeout, waitDuration, countBefore)), nil
 		}
 
-		// Return trace with request context
+		trace.HTTPMethod = method
+		trace.URI = requestURI
+
 		type triggerResult struct {
 			HTTPStatus int                   `json:"http_status"`
 			Request    string                `json:"request"`
+			RunID      string                `json:"run_id"`
+			Warning    string                `json:"warning,omitempty"`
 			Trace      *calltree.TraceResult `json:"trace"`
 		}
-
-		return jsonResult(triggerResult{
+		result := triggerResult{
 			HTTPStatus: statusCode,
 			Request:    fmt.Sprintf("%s %s", method, rawURL),
+			RunID:      runID,
 			Trace:      trace,
-		})
+		}
+		if httpTimedOut {
+			result.Warning = fmt.Sprintf("HTTP request timed out after %ds, but the trace of run %s was captured.", timeout, runID)
+		}
+		return jsonResult(result)
 	}
+}
+
+func traceNotFoundMessage(store *watcher.Store, method, rawURL, runID string, statusCode int, httpTimedOut bool, timeout int, waited time.Duration, countBefore int) string {
+	var b strings.Builder
+	dir := store.SourceDir()
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if httpTimedOut {
+		fmt.Fprintf(&b, "HTTP request %s %s timed out after %ds", method, rawURL, timeout)
+	} else {
+		fmt.Fprintf(&b, "Request %s %s returned status %d", method, rawURL, statusCode)
+	}
+	fmt.Fprintf(&b, ", but no trace for run %s appeared in %s within %ds.\n\n", runID, dir, int(waited.Seconds()))
+
+	others := store.AddedSince(countBefore)
+	if len(others) == 0 {
+		b.WriteString("No trace at all was ingested from this directory meanwhile.\n\n")
+	} else {
+		fmt.Fprintf(&b, "%d other trace(s) were ingested meanwhile, none carrying this run id:\n", len(others))
+		for i, t := range others {
+			if i == 5 {
+				fmt.Fprintf(&b, "  … %d more\n", len(others)-5)
+				break
+			}
+			fmt.Fprintf(&b, "  - %s\n", filepath.Base(t.TraceFile))
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("Likely causes:\n")
+	fmt.Fprintf(&b, "  1. The PHP process writes its traces elsewhere: another compose stack or worktree, or a volume that does not map xdebug.output_dir to %s. A stack with its own trace directory needs its own `legacy-map serve <that directory>`.\n", dir)
+	b.WriteString("  2. XDebug did not trace this request: xdebug.mode must include trace and xdebug.start_with_request must be trigger or yes. In FrankenPHP worker mode, per-request triggers are ignored.\n")
+	b.WriteString("  3. The trace file name does not carry the run id: the id travels in the query string, so xdebug.trace_output_name must contain %R (e.g. trace.%c.%R.%u).\n")
+	b.WriteString("  4. The trace is large and still being written or parsed: check list_traces again in a moment.\n")
+	if httpTimedOut {
+		fmt.Fprintf(&b, "  5. The HTTP call was cut after %ds: retry with timeout=%d or start the server with --http-timeout=%d.\n", timeout, timeout*2, timeout*2)
+	}
+	return b.String()
 }
 
 func isTimeoutError(err error) bool {

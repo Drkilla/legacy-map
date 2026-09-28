@@ -11,7 +11,7 @@ for _ in $(seq 1 60); do curl -s -o /dev/null -m 2 "http://127.0.0.1:$b_port/pin
 echo "[stacks] $(docker ps --format '{{.Names}}' | grep classic | tr '\n' ' ')"
 
 cd "$E2E_DIR/app" || exit 1
-python3 ../scenarios/mcp_client.py --bin "$bin" --dir ../traces/classic --max-chars 400 \
+python3 ../scenarios/mcp_client.py --bin "$bin" --dir ../traces/classic --max-chars 3000 \
     --step trigger_trace "{\"url\":\"http://127.0.0.1:$b_port/cart/7/items/2\",\"method\":\"DELETE\"}"
 echo "[stack B trace dir] $(ls "$E2E_DIR/traces-b/classic")"
 echo "[stack A trace dir, watched] $(ls "$E2E_DIR/traces/classic" | wc -l) files"

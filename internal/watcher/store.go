@@ -10,11 +10,12 @@ import (
 
 // Store is a thread-safe ring buffer of TraceResult.
 type Store struct {
-	mu    sync.RWMutex
-	buf   []*calltree.TraceResult
-	size  int
-	pos   int // next write position
-	count int // total items written (for knowing if buf is full)
+	mu        sync.RWMutex
+	buf       []*calltree.TraceResult
+	size      int
+	pos       int // next write position
+	count     int // total items written (for knowing if buf is full)
+	sourceDir string
 }
 
 // NewStore creates a ring buffer store with the given capacity.
@@ -98,6 +99,54 @@ func (s *Store) All() []*calltree.TraceResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	available := s.count
+	if available > s.size {
+		available = s.size
+	}
+	return s.lastN(available)
+}
+
+func (s *Store) SourceDir() string {
+	return s.sourceDir
+}
+
+func (s *Store) FindRun(runID string) *calltree.TraceResult {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, t := range s.all() {
+		if t.RunID == runID {
+			return t
+		}
+	}
+	return nil
+}
+
+func (s *Store) WaitForRun(ctx context.Context, runID string) (*calltree.TraceResult, bool) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if t := s.FindRun(runID); t != nil {
+			return t, true
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Store) AddedSince(countBefore int) []*calltree.TraceResult {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := s.count - countBefore
+	if n <= 0 {
+		return nil
+	}
+	return s.lastN(n)
+}
+
+func (s *Store) all() []*calltree.TraceResult {
 	available := s.count
 	if available > s.size {
 		available = s.size

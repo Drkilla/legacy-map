@@ -8,6 +8,12 @@ import (
 
 var xdebugTriggerParam = regexp.MustCompile(`^XDEBUG_(TRACE|TRIGGER|SESSION|SESSION_START|PROFILE)=`)
 
+var runIDPattern = regexp.MustCompile(`lm-[0-9a-f]{16}`)
+
+func RunIDFromFilename(path string) string {
+	return runIDPattern.FindString(filepath.Base(path))
+}
+
 type requestPart struct {
 	path  []string
 	query []string

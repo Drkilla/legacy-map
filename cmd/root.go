@@ -144,6 +144,7 @@ func parseTraceFile(path string, cfg *filter.Config, opts *calltree.BuildOptions
 	result.TraceFile = path
 	result.Timestamp = time.Now().Format(time.RFC3339)
 	result.HTTPMethod, result.URI = watcher.DetectURIFromFilename(path)
+	result.RunID = watcher.RunIDFromFilename(path)
 	return result, nil
 }
 

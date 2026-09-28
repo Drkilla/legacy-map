@@ -36,6 +36,7 @@ type TraceResult struct {
 	Scenario      string        `json:"scenario,omitempty"`
 	Timestamp     string        `json:"timestamp"`
 	TraceFile     string        `json:"trace_file"`
+	RunID         string        `json:"run_id,omitempty"`
 	HTTPMethod    string        `json:"http_method,omitempty"`
 	URI           string        `json:"uri,omitempty"`
 	TotalCalls    int           `json:"total_calls_raw"`
