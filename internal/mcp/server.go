@@ -162,6 +162,10 @@ Parameters:
 					"type":        "integer",
 					"description": "HTTP timeout in seconds (default: 30). Increase for slow endpoints (LLM calls, heavy processing).",
 				},
+				"focus": map[string]any{
+					"type":        "string",
+					"description": `Comma-separated function prefixes to expand fully, vendor code included (e.g. "Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor::process"). The focused call and everything it calls are kept with parameters and return values.`,
+				},
 			},
 			Required: []string{"url"},
 		},
@@ -370,6 +374,10 @@ func handleTriggerTraceWith(store *watcher.Store, cfg triggerConfig) server.Tool
 		q := u.Query()
 		q.Set("XDEBUG_TRACE", runID)
 		u.RawQuery = q.Encode()
+
+		if focus := req.GetString("focus", ""); focus != "" {
+			store.SetRunFocus(runID, strings.Split(focus, ","))
+		}
 
 		countBefore := store.Count()
 

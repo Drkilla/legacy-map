@@ -139,3 +139,34 @@ func TestDiffText_NoDifferences(t *testing.T) {
 		t.Errorf("expected no-differences message:\n%s", out)
 	}
 }
+
+func sandwichResult(t *testing.T) *calltree.TraceResult {
+	t.Helper()
+	cfg := filter.NewConfig(filter.DefaultExcludedNamespaces, []string{`App\`})
+	r, err := calltree.ParseTraceFile("../../testdata/vendor-sandwich.xt", cfg, "/app/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestTree_ExternalCallsInCallOrder(t *testing.T) {
+	out := Tree(sandwichResult(t))
+	ext := "⤷ " + `Sylius\Component\Order\Processor\CompositeOrderProcessor->process`
+	if n := strings.Count(out, ext); n != 1 {
+		t.Fatalf("external call should be rendered once, got %d times:\n%s", n, out)
+	}
+	iLoad := strings.Index(out, `App\Cart\CartService->load`)
+	iExt := strings.Index(out, ext)
+	iLoyalty := strings.Index(out, `App\OrderProcessing\LoyaltyPointsProcessor->process`)
+	if !(iLoad < iExt && iExt < iLoyalty) {
+		t.Fatalf("expected load, then the vendor processor, then the app processor it calls:\n%s", out)
+	}
+}
+
+func TestMermaid_AppCodeCalledByVendorIsDrawnFromTheVendor(t *testing.T) {
+	out := Mermaid(sandwichResult(t))
+	if !strings.Contains(out, "CompositeOrderProcessor->>LoyaltyPointsProcessor: process") {
+		t.Fatalf("expected the vendor processor to call the app processor:\n%s", out)
+	}
+}

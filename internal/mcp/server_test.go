@@ -203,3 +203,27 @@ func TestGetLastTrace_EmptyStoreMentionsIngestionInProgress(t *testing.T) {
 		t.Fatalf("expected the pending ingestion to be reported, got: %s", out)
 	}
 }
+
+func TestTriggerTrace_FocusIsAppliedToItsRun(t *testing.T) {
+	dir := t.TempDir()
+	w := watcher.New(watcher.Config{Dir: dir, BufferSize: 10, PathPrefix: "/app/"})
+	go w.Run()
+	t.Cleanup(w.Stop)
+	time.Sleep(200 * time.Millisecond)
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "vendor-sandwich.xt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		os.WriteFile(filepath.Join(dir, "trace.1._cart_XDEBUG_TRACE="+r.URL.Query().Get("XDEBUG_TRACE")+".1790500000.000001.xt"), data, 0644)
+	}))
+	defer srv.Close()
+
+	out := callTool(t, handleTriggerTrace(w.Store(), 5), context.Background(), map[string]any{
+		"url":   srv.URL + "/cart/7/items/2",
+		"focus": `Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor::process`,
+	})
+	if !strings.Contains(out, `"focus":true`) || !strings.Contains(out, `"class":"Sylius\\Component\\Core\\OrderProcessing\\OrderPaymentProcessor","method":"process"`) {
+		t.Fatalf("expected the focused vendor method in the returned trace, got: %s", out)
+	}
+}

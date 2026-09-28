@@ -26,6 +26,7 @@ Outil CLI Go qui capture et analyse les traces XDebug pour cartographier les flu
 - `--app-ns` : préfixes namespace applicatif (défaut: auto-détection composer.json PSR-4/PSR-0, sinon `App\`)
 - `--preset` : preset framework ajoutant des exclusions (`symfony`, `laravel`)
 - `--path-prefix` : préfixe à retirer des chemins (défaut: `/app/`)
+- `--focus` : préfixes de fonctions à développer entièrement avec leurs valeurs (ex: `Vendor\Class::method`)
 - `--format` : format de sortie de `parse` (`json` défaut, `tree`, `mermaid`, `markdown`) et `diff` (`text` défaut, `json`)
 - `--buffer-size` : nombre de traces en mémoire (défaut: 20, pour watch/serve)
 - `--http-timeout` : timeout HTTP par défaut pour trigger_trace en secondes (défaut: 30, pour serve)
@@ -39,7 +40,9 @@ Outil CLI Go qui capture et analyse les traces XDebug pour cartographier les flu
 - Les TraceResult sont stockés dans un ring buffer thread-safe (sync.RWMutex)
 - Les valeurs de params/return sont tronquées à 200 chars pour limiter le bruit
 - Les appels répétés consécutifs sont mergés (call_count) ; les sous-arbres identiques sont collapsés (repeat_count)
-- Les external calls sont dédupliqués par nœud
+- Les appels vendor faits depuis du code app sont des enfants `external: true` placés dans l'ordre d'appel ; le code App appelé à l'intérieur d'un vendor y est rattaché comme enfant (jamais perdu) ; `external_calls` garde la liste dédupliquée par nœud
+- `--focus` (CLI) / `focus` (trigger_trace) : le sous-arbre de l'appel ciblé est gardé entier (vendor et namespaces exclus compris, hors fonctions internes PHP), sans collapse
+- Chaque sortie JSON porte `schema_version` (2 depuis les externes ordonnés), un `filter_report` (appels écartés par règle) et des `warnings` (ex. aucune ligne de retour → `xdebug.collect_return=1`)
 - Les fixtures de tests vivent dans `testdata/` (whitelistées dans .gitignore malgré la règle `*.xt`)
 - Les tests d'intégration sur traces réelles utilisent la variable d'env `LEGACY_MAP_REAL_TRACES`
 

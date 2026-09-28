@@ -1,0 +1,74 @@
+Version: 3.5.3
+File format: 4
+TRACE START [2026-09-28 09:41:00.000000]
+1	1	0	0.000200	400064	{main}	1		/app/public/index.php	0	0
+2	2	0	0.000300	400128	App\Controller\CartController->deleteItem	1		/app/vendor/symfony/http-kernel/HttpKernel.php	181	2	7	2
+3	3	0	0.000400	400192	App\Cart\CartService->removeItem	1		/app/src/Controller/CartController.php	20	2	7	2
+4	4	0	0.000500	400256	App\Cart\CartService->load	1		/app/src/Cart/CartService.php	19	1	7
+5	5	0	0.000600	400320	App\Repository\OrderRepository->find	1		/app/src/Cart/CartService.php	36	1	7
+5	5	1	0.000700	400320
+5	5	R			class App\Entity\Order { ... }
+4	4	1	0.000800	400320
+4	4	R			class App\Entity\Order { ... }
+4	6	0	0.000900	400384	App\Entity\Order->removeItem	1		/app/src/Cart/CartService.php	20	1	2
+5	7	0	0.001000	400448	Doctrine\Common\Collections\ArrayCollection->remove	1		/app/src/Entity/Order.php	37	1	2
+5	7	1	0.001100	400448
+5	7	R			class App\Entity\OrderItem { ... }
+4	6	1	0.001200	400448
+4	6	R			NULL
+4	8	0	0.001300	400512	Sylius\Component\Order\Processor\CompositeOrderProcessor->process	1		/app/src/Cart/CartService.php	21	1	class App\Entity\Order { ... }
+5	9	0	0.001400	400576	Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor->process	1		/app/vendor/fixture/sylius-standin/src/Order/Processor/CompositeOrderProcessor.php	17	1	class App\Entity\Order { ... }
+6	10	0	0.001500	400640	App\Entity\Order->getTotal	1		/app/vendor/fixture/sylius-standin/src/Core/OrderProcessing/OrderPaymentProcessor.php	12	0
+7	11	0	0.001600	400704	Doctrine\Common\Collections\ArrayCollection->getIterator	1		/app/src/Entity/Order.php	48	0
+7	11	1	0.001700	400704
+7	11	R			class ArrayIterator { ... }
+6	10	1	0.001800	400704
+6	10	R			15660
+6	12	0	0.001900	400768	App\Entity\Order->getItems	1		/app/vendor/fixture/sylius-standin/src/Core/OrderProcessing/OrderPaymentProcessor.php	13	0
+6	12	1	0.002000	400768
+6	12	R			class Doctrine\Common\Collections\ArrayCollection { ... }
+6	13	0	0.002100	400832	Doctrine\Common\Collections\ArrayCollection->count	1		/app/vendor/fixture/sylius-standin/src/Core/OrderProcessing/OrderPaymentProcessor.php	13	0
+6	13	1	0.002200	400832
+6	13	R			2
+6	14	0	0.002300	400896	Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor->resolveState	1		/app/vendor/fixture/sylius-standin/src/Core/OrderProcessing/OrderPaymentProcessor.php	21	1	15660
+6	14	1	0.002400	400896
+6	14	R			'awaiting_payment'
+6	15	0	0.002500	400960	App\Entity\Order->setPaymentState	1		/app/vendor/fixture/sylius-standin/src/Core/OrderProcessing/OrderPaymentProcessor.php	21	1	'awaiting_payment'
+6	15	1	0.002600	400960
+6	15	R			NULL
+5	9	1	0.002700	400960
+5	9	R			NULL
+5	16	0	0.002800	401024	App\OrderProcessing\LoyaltyPointsProcessor->process	1		/app/vendor/fixture/sylius-standin/src/Order/Processor/CompositeOrderProcessor.php	17	1	class App\Entity\Order { ... }
+6	17	0	0.002900	401088	App\Entity\Order->getTotal	1		/app/src/OrderProcessing/LoyaltyPointsProcessor.php	16	0
+6	17	1	0.003000	401088
+6	17	R			15660
+6	18	0	0.003100	401152	App\OrderProcessing\LoyaltyPointsProcessor->computePoints	1		/app/src/OrderProcessing/LoyaltyPointsProcessor.php	16	1	15660
+7	19	0	0.003200	401216	intdiv	0		/app/src/OrderProcessing/LoyaltyPointsProcessor.php	21	2	15660	1000
+7	19	1	0.003300	401216
+7	19	R			15
+6	18	1	0.003400	401216
+6	18	R			15
+6	20	0	0.003500	401280	App\Entity\Order->setLoyaltyPoints	1		/app/src/OrderProcessing/LoyaltyPointsProcessor.php	16	1	15
+6	20	1	0.003600	401280
+6	20	R			NULL
+5	16	1	0.003700	401280
+5	16	R			NULL
+4	8	1	0.003800	401280
+4	8	R			NULL
+3	3	1	0.003900	401280
+3	3	R			class App\Entity\Order { ... }
+3	21	0	0.004000	401344	App\Entity\Order->getTotal	1		/app/src/Controller/CartController.php	24	0
+3	21	1	0.004100	401344
+3	21	R			15660
+3	22	0	0.004200	401408	Symfony\Component\HttpFoundation\JsonResponse->__construct	1		/app/src/Controller/CartController.php	22	1	[...]
+4	23	0	0.004300	401472	Symfony\Component\HttpFoundation\JsonResponse->setData	1		/app/vendor/symfony/http-foundation/JsonResponse.php	44	1	[...]
+4	23	1	0.004400	401472
+4	23	R			class Symfony\Component\HttpFoundation\JsonResponse { ... }
+3	22	1	0.004500	401472
+3	22	R			NULL
+2	2	1	0.004600	401472
+2	2	R			class Symfony\Component\HttpFoundation\JsonResponse { ... }
+1	1	1	0.004700	401472
+			0.004800	401472
+TRACE END   [2026-09-28 09:41:00.010000]
+

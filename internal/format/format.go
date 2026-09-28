@@ -86,8 +86,10 @@ func writeTreeChildren(b *strings.Builder, n *calltree.CallNode, prefix string) 
 		node *calltree.CallNode
 	}
 	items := make([]item, 0, len(n.ExternalCalls)+len(n.Children))
-	for _, ext := range n.ExternalCalls {
-		items = append(items, item{text: "⤷ " + ext})
+	if !hasExternalChildren(n) {
+		for _, ext := range n.ExternalCalls {
+			items = append(items, item{text: "⤷ " + ext})
+		}
 	}
 	for _, c := range n.Children {
 		items = append(items, item{node: c})
@@ -102,7 +104,14 @@ func writeTreeChildren(b *strings.Builder, n *calltree.CallNode, prefix string) 
 			b.WriteString(prefix + connector + it.text + "\n")
 			continue
 		}
-		b.WriteString(prefix + connector + nodeLabel(it.node) + "\n")
+		label := nodeLabel(it.node)
+		if it.node.External {
+			label = "⤷ " + label
+		}
+		if it.node.Focus {
+			label += " [focus]"
+		}
+		b.WriteString(prefix + connector + label + "\n")
 		writeTreeChildren(b, it.node, childPrefix)
 	}
 }
@@ -181,13 +190,19 @@ func (g *mermaidGen) walk(n *calltree.CallNode, parentActor string) {
 		} else if n.CallCount > 1 {
 			label += fmt.Sprintf(" ×%d", n.CallCount)
 		}
-		fmt.Fprintf(&g.edges, "    %s->>%s: %s\n", parentActor, self, label)
+		arrow := "->>"
+		if n.External {
+			arrow = "-->>"
+		}
+		fmt.Fprintf(&g.edges, "    %s%s%s: %s\n", parentActor, arrow, self, label)
 	}
 
-	for _, ext := range n.ExternalCalls {
-		target := g.actor(ext)
-		_, method := splitClassMethod(ext)
-		fmt.Fprintf(&g.edges, "    %s-->>%s: %s\n", self, target, method)
+	if !hasExternalChildren(n) {
+		for _, ext := range n.ExternalCalls {
+			target := g.actor(ext)
+			_, method := splitClassMethod(ext)
+			fmt.Fprintf(&g.edges, "    %s-->>%s: %s\n", self, target, method)
+		}
 	}
 
 	for _, child := range n.Children {
@@ -259,6 +274,15 @@ func collectExternalCalls(n *calltree.CallNode) []string {
 }
 
 // --- helpers ---
+
+func hasExternalChildren(n *calltree.CallNode) bool {
+	for _, c := range n.Children {
+		if c.External {
+			return true
+		}
+	}
+	return false
+}
 
 // splitClassMethod splits "Class->method" / "Class::method" into class and method.
 func splitClassMethod(name string) (class, method string) {

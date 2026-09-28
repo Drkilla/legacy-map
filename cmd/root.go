@@ -59,6 +59,7 @@ var (
 	flagFormat      string
 	flagIngestWait  int
 	flagStall       int
+	flagFocus       []string
 )
 
 func init() {
@@ -76,6 +77,8 @@ func init() {
 			"Disable collapsing of trivial leaf calls (getters, setters, hydrations)")
 		cmd.Flags().StringVar(&flagPreset, "preset", "",
 			"Framework preset adding excluded namespaces (symfony, laravel)")
+		cmd.Flags().StringSliceVar(&flagFocus, "focus", nil,
+			"Function prefixes to expand fully with their values, vendor code included (e.g. Vendor\\Class::method)")
 	}
 
 	parseCmd.Flags().StringVar(&flagScenario, "scenario", "",
@@ -292,5 +295,5 @@ func buildFilterConfig() (*filter.Config, error) {
 		}
 	}
 
-	return filter.NewConfig(excluded, appPrefixes), nil
+	return filter.NewConfig(excluded, appPrefixes).WithFocus(flagFocus), nil
 }

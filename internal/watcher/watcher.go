@@ -269,7 +269,11 @@ func (w *Watcher) ingest(path string, info os.FileInfo, complete bool, st *fileS
 
 	start := time.Now()
 	traceStart, _ := parser.ReadTraceStart(path)
-	result, err := calltree.ParseTraceFile(path, w.cfg.Filter, w.cfg.PathPrefix, w.cfg.BuildOptions)
+	cfg := w.cfg.Filter
+	if focus := w.store.RunFocus(runID); runID != "" && len(focus) > 0 {
+		cfg = cfg.WithFocus(append(append([]string(nil), cfg.Focus...), focus...))
+	}
+	result, err := calltree.ParseTraceFile(path, cfg, w.cfg.PathPrefix, w.cfg.BuildOptions)
 	if err != nil {
 		log.Printf("✗ Parse error %s: %v", filepath.Base(path), err)
 		w.store.SetPending(PendingIngest{Path: path, RunID: runID, Size: info.Size(), State: "failed", Error: err.Error()})

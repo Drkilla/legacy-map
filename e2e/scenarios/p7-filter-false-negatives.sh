@@ -50,3 +50,23 @@ def walk(n):
 walk(json.load(sys.stdin)["call_tree"])
 print(vals)'
 done
+
+focus='Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor::process'
+echo "[focus=$focus] tree:"
+"$bin" parse --format=tree --focus="$focus" "$trace" 2>/dev/null | sed -n '/OrderPaymentProcessor->process/,/setPaymentState/p'
+"$bin" parse --focus="$focus" "$trace" 2>/dev/null | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+def walk(n, out):
+    out.append(n)
+    for c in n.get("children") or []:
+        walk(c, out)
+    return out
+nodes = walk(r["call_tree"], [])
+target = next(n for n in nodes if n.get("focus"))
+print("[focus] returns inside", target["function"] + ":")
+for c in walk(target, [])[1:]:
+    if c.get("return") is not None:
+        print("   ", c["function"], "->", c["return"])
+print("[filter_report]", json.dumps(r.get("filter_report")))
+print("[warnings]", r.get("warnings"))'

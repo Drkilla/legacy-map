@@ -32,6 +32,8 @@ func init() {
 		"Path prefix to strip from filenames to make them relative")
 	diffCmd.Flags().StringVar(&flagPreset, "preset", "",
 		"Framework preset adding excluded namespaces (symfony, laravel)")
+	diffCmd.Flags().StringSliceVar(&flagFocus, "focus", nil,
+		"Function prefixes to expand fully, vendor code included")
 	diffCmd.Flags().StringVar(&flagDiffFormat, "format", "text",
 		"Output format: text (default), json")
 
