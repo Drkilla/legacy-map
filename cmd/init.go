@@ -48,8 +48,8 @@ const xdebugINITemplate = `; legacy-map XDebug trace configuration
 
 xdebug.mode=trace
 xdebug.trace_format=1
-xdebug.trace_output_dir=%s
-xdebug.trace_output_name=trace.%%t.%%R
+xdebug.output_dir=%s
+xdebug.trace_output_name=trace.%%c.%%R.%%u
 xdebug.start_with_request=trigger
 xdebug.collect_return=1
 xdebug.collect_assignments=0
@@ -122,7 +122,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "📝 Writing configuration...")
 
-	iniContent := fmt.Sprintf(xdebugINITemplate, traceDir)
+	iniContent := renderXdebugINI(traceDir)
 	if _, err := os.Stat("xdebug-trace.ini"); err == nil {
 		fmt.Fprint(os.Stderr, "⚠ xdebug-trace.ini already exists. Overwrite? [y/N] ")
 		scanner := bufio.NewScanner(os.Stdin)
@@ -196,6 +196,10 @@ skipINI:
 	fmt.Fprint(os.Stderr, claudeMDSnippet)
 
 	return nil
+}
+
+func renderXdebugINI(traceDir string) string {
+	return fmt.Sprintf(xdebugINITemplate, traceDir)
 }
 
 type xdebugStatus int
@@ -347,23 +351,30 @@ func printXdebugMissing(isDocker bool, dockerService string) {
 	fmt.Fprintln(os.Stderr, "    legacy-map init")
 }
 
-func appendGitignore() error {
-	const entry = "xdebug-traces/*.xt"
+var gitignoreEntries = []string{"xdebug-traces/*.xt", "xdebug-traces/*.xt.gz"}
 
+func appendGitignore() error {
 	data, err := os.ReadFile(".gitignore")
 	if os.IsNotExist(err) {
-		return nil // no .gitignore, skip
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read .gitignore: %w", err)
 	}
 
-	// Check if already present
+	present := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n") {
-		if strings.TrimSpace(line) == entry {
-			fmt.Fprintln(os.Stderr, "✓ .gitignore already contains "+entry)
-			return nil
+		present[strings.TrimSpace(line)] = true
+	}
+	var missing []string
+	for _, entry := range gitignoreEntries {
+		if !present[entry] {
+			missing = append(missing, entry)
 		}
+	}
+	if len(missing) == 0 {
+		fmt.Fprintln(os.Stderr, "✓ .gitignore already ignores trace files")
+		return nil
 	}
 
 	f, err := os.OpenFile(".gitignore", os.O_WRONLY|os.O_APPEND, 0644)
@@ -372,12 +383,12 @@ func appendGitignore() error {
 	}
 	defer f.Close()
 
-	// Ensure we start on a new line
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		fmt.Fprintln(f)
 	}
-	fmt.Fprintln(f, entry)
-	fmt.Fprintln(os.Stderr, "✓ Added "+entry+" to .gitignore")
-
+	for _, entry := range missing {
+		fmt.Fprintln(f, entry)
+		fmt.Fprintln(os.Stderr, "✓ Added "+entry+" to .gitignore")
+	}
 	return nil
 }

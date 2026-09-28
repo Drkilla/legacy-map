@@ -288,9 +288,7 @@ func handleTriggerTrace(store *watcher.Store, defaultTimeout int) server.ToolHan
 			return textResult(fmt.Sprintf("Request creation error: %s", err)), nil
 		}
 
-		// Add XDebug triggers (cover all modes)
 		httpReq.AddCookie(&http.Cookie{Name: "XDEBUG_TRACE", Value: "1"})
-		httpReq.Header.Set("X-Xdebug-Trigger", "1")
 
 		// Add user headers
 		if args := req.GetArguments(); args != nil {

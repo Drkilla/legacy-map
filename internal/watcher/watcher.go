@@ -230,22 +230,3 @@ func (w *Watcher) processFile(path string) {
 	log.Printf("✓ Trace parsed: %s %s — %d app calls (filtered from %d) in %s",
 		method, uri, result.FilteredCalls, result.TotalCalls, dur.Round(time.Millisecond))
 }
-
-// DetectURIFromFilename extracts URI from XDebug trace filename.
-func DetectURIFromFilename(path string) (method, uri string) {
-	base := filepath.Base(path)
-	base = strings.TrimSuffix(base, ".gz")
-	base = strings.TrimSuffix(base, ".xt")
-
-	parts := strings.SplitN(base, ".", 3)
-	if len(parts) < 3 {
-		return "", ""
-	}
-
-	uriPart := parts[2]
-	if idx := strings.Index(uriPart, "_XDEBUG_TRACE"); idx != -1 {
-		uriPart = uriPart[:idx]
-	}
-	uri = strings.ReplaceAll(uriPart, "_", "/")
-	return "", uri
-}

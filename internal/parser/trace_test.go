@@ -261,3 +261,16 @@ func TestOpenTraceFile_CorruptGzip(t *testing.T) {
 		t.Fatal("expected error on corrupt gzip file")
 	}
 }
+
+func TestParseStream_HumanReadableFormatIsExplained(t *testing.T) {
+	input := "TRACE START [2026-09-28 09:37:50.161363]\n    0.0002     392824   -> {main}() /app/bin/console:0\n    0.0002     392856     -> dirname($path = '/app/bin') /app/bin/console:7\n"
+	err := ParseStream(strings.NewReader(input), func(e TraceEntry) error {
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected an error on a human-readable (format 0) trace")
+	}
+	if !strings.Contains(err.Error(), "xdebug.trace_format=1") {
+		t.Fatalf("error should tell how to fix the format, got: %v", err)
+	}
+}

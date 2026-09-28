@@ -94,14 +94,8 @@ func ParseStream(r io.Reader, callback func(TraceEntry) error) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, initialScanBufferSize), maxScanBufferSize)
 
-	// Skip 3-line header: Version, File format, TRACE START
-	for i := 0; i < 3; i++ {
-		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil {
-				return fmt.Errorf("reading header: %w", err)
-			}
-			return fmt.Errorf("unexpected end of file in header (line %d)", i+1)
-		}
+	if err := checkHeader(scanner); err != nil {
+		return err
 	}
 
 	lineNum := 3
@@ -129,6 +123,32 @@ func ParseStream(r io.Reader, callback func(TraceEntry) error) error {
 			return fmt.Errorf("line %d exceeds %d MB — reduce xdebug.var_display_max_data or disable xdebug.collect_params", lineNum+1, maxScanBufferSize/(1024*1024))
 		}
 		return err
+	}
+	return nil
+}
+
+func checkHeader(scanner *bufio.Scanner) error {
+	for i := 0; i < 3; i++ {
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return fmt.Errorf("reading header: %w", err)
+			}
+			return fmt.Errorf("unexpected end of file in header (line %d)", i+1)
+		}
+		if i > 0 {
+			continue
+		}
+		first := scanner.Text()
+		if strings.HasPrefix(first, "Version:") {
+			continue
+		}
+		if strings.HasPrefix(first, "TRACE START") {
+			return errors.New("human-readable trace (xdebug.trace_format=0): legacy-map reads the computerized format only, set xdebug.trace_format=1 (CLI: php -d xdebug.trace_format=1 …)")
+		}
+		if len(first) > 60 {
+			first = first[:60] + "…"
+		}
+		return fmt.Errorf("unrecognized trace header %q: legacy-map reads computerized traces only, set xdebug.trace_format=1", first)
 	}
 	return nil
 }

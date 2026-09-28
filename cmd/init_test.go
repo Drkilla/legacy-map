@@ -100,8 +100,11 @@ func TestAppendGitignore(t *testing.T) {
 		}
 
 		data, _ := os.ReadFile(".gitignore")
-		if !strings.Contains(string(data), "xdebug-traces/*.xt") {
+		if !strings.Contains(string(data), "xdebug-traces/*.xt\n") {
 			t.Fatal("expected entry to be appended")
+		}
+		if !strings.Contains(string(data), "xdebug-traces/*.xt.gz\n") {
+			t.Fatal("expected gzip entry to be appended")
 		}
 	})
 
@@ -119,9 +122,18 @@ func TestAppendGitignore(t *testing.T) {
 		}
 
 		data, _ := os.ReadFile(".gitignore")
-		count := strings.Count(string(data), "xdebug-traces/*.xt")
-		if count != 1 {
-			t.Fatalf("expected exactly 1 entry, got %d", count)
+		lines := strings.Split(string(data), "\n")
+		plain, gz := 0, 0
+		for _, l := range lines {
+			switch l {
+			case "xdebug-traces/*.xt":
+				plain++
+			case "xdebug-traces/*.xt.gz":
+				gz++
+			}
+		}
+		if plain != 1 || gz != 1 {
+			t.Fatalf("expected exactly 1 entry of each, got %d plain and %d gz", plain, gz)
 		}
 	})
 
@@ -243,5 +255,18 @@ func TestRunInitSkipCheck(t *testing.T) {
 	}
 	if !strings.Contains(content, "xdebug.trace_format=1") {
 		t.Fatal("expected trace_format=1 in ini")
+	}
+}
+
+func TestXdebugINITemplate_UsesXdebug3Settings(t *testing.T) {
+	ini := renderXdebugINI("/tmp/xdebug-traces")
+	if !strings.Contains(ini, "\nxdebug.output_dir=/tmp/xdebug-traces\n") {
+		t.Fatalf("expected xdebug.output_dir, got:\n%s", ini)
+	}
+	if strings.Contains(ini, "trace_output_dir") {
+		t.Fatalf("xdebug.trace_output_dir is ignored by XDebug 3, got:\n%s", ini)
+	}
+	if !strings.Contains(ini, "\nxdebug.trace_output_name=trace.%c.%R.%u\n") {
+		t.Fatalf("expected a per-request unique trace_output_name containing %%R, got:\n%s", ini)
 	}
 }
