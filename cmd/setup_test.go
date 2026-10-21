@@ -36,12 +36,13 @@ const xdebugConnectMessage = "Xdebug: [Step Debug] Could not connect to debuggin
 
 type fakeStack struct {
 	scanDir   string
+	mode      string
 	configErr string
 }
 
 func fakeDocker(t *testing.T) *[]dockerCall {
 	t.Helper()
-	return fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/conf.d"})
+	return fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/conf.d", mode: "debug|1"})
 }
 
 func fakeDockerFor(t *testing.T, stack fakeStack) *[]dockerCall {
@@ -57,7 +58,7 @@ func fakeDockerFor(t *testing.T, stack fakeStack) *[]dockerCall {
 		case strings.Contains(joined, "php --ini"):
 			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: " + stack.scanDir + "\n", xdebugConnectMessage, nil
 		case strings.Contains(joined, "php -r"):
-			return "debug|1", xdebugConnectMessage, nil
+			return stack.mode, xdebugConnectMessage, nil
 		case strings.HasSuffix(joined, " config -q"):
 			data, _ := os.ReadFile(args[len(args)-3])
 			call.checked = string(data)
@@ -177,7 +178,7 @@ func TestSetup_MountsTheIniInTheLastScannedDirectory(t *testing.T) {
 	dir := gitProject(t)
 	chdir(t, dir)
 	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
-	fakeDockerFor(t, fakeStack{scanDir: ":/usr/local/etc/php/app.conf.d"})
+	fakeDockerFor(t, fakeStack{scanDir: ":/usr/local/etc/php/app.conf.d", mode: "debug|1"})
 	if err := runSetup(setupCmd, nil); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
@@ -197,7 +198,7 @@ func TestSetup_FailsWhenPHPScansNoIniDirectory(t *testing.T) {
 	chdir(t, dir)
 	home := t.TempDir()
 	t.Setenv("LEGACY_MAP_HOME", home)
-	calls := fakeDockerFor(t, fakeStack{scanDir: "(none)"})
+	calls := fakeDockerFor(t, fakeStack{scanDir: "(none)", mode: "debug|1"})
 	err := runSetup(setupCmd, nil)
 	if err == nil || !strings.Contains(err.Error(), "(none)") {
 		t.Fatalf("setup should fail and cite what php --ini reported, got %v", err)
@@ -217,7 +218,7 @@ func TestSetup_ComposeRejectsTheOverlay_NothingWrittenNoUp(t *testing.T) {
 	chdir(t, dir)
 	home := t.TempDir()
 	t.Setenv("LEGACY_MAP_HOME", home)
-	calls := fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/conf.d", configErr: composeRejection})
+	calls := fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/conf.d", mode: "debug|1", configErr: composeRejection})
 	err := runSetup(setupCmd, nil)
 	if err == nil || !strings.Contains(err.Error(), composeRejection) {
 		t.Fatalf("setup should fail and cite the docker compose error, got %v", err)
@@ -252,7 +253,7 @@ func TestSetup_ComposeRejectsTheOverlay_PreviousSetupLeftAsIs(t *testing.T) {
 		return m
 	}
 	before := read()
-	calls := fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/app.conf.d", configErr: composeRejection})
+	calls := fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/app.conf.d", mode: "debug|1", configErr: composeRejection})
 	if err := runSetup(setupCmd, nil); err == nil {
 		t.Fatal("second setup should fail")
 	}
@@ -306,6 +307,35 @@ func TestSetup_ChecksTheRenderedOverlayBeforeWritingAndUp(t *testing.T) {
 	final, err := os.ReadFile(filepath.Join(state, overlay.OverrideName))
 	if err != nil || config.checked == "" || config.checked != string(final) {
 		t.Fatalf("the override written must be the one checked: checked\n%s\nwritten (%v)\n%s", config.checked, err, final)
+	}
+}
+
+func TestSetup_XdebugModeOffInTheContainer_ServiceGetsTraceAndTeardownRestoresIt(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
+	calls := fakeDockerFor(t, fakeStack{scanDir: ":/usr/local/etc/php/app.conf.d", mode: "off|yes"})
+	if err := runSetup(setupCmd, nil); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	state, _ := overlay.StateDirFor(dir)
+	data, err := os.ReadFile(filepath.Join(state, overlay.OverrideName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "services:\n  php:\n    environment:\n      XDEBUG_MODE: \"trace\"\n"; !strings.HasPrefix(string(data), want) {
+		t.Fatalf("XDEBUG_MODE=off in the container overrides xdebug.mode of the ini: the override must set it on the service, want prefix\n%sgot\n%s", want, data)
+	}
+	if strings.Contains(string(data), "XDEBUG_SESSION") {
+		t.Fatalf("the debugger was off, it must stay off:\n%s", data)
+	}
+	if err := runTeardown(teardownCmd, nil); err != nil {
+		t.Fatalf("teardown: %v", err)
+	}
+	ups := upCalls(*calls)
+	want := strings.Join(composeArgs([]string{filepath.Join(dir, "compose.yaml"), filepath.Join(dir, "compose.override.yml")}, "up", "-d", "php"), " ")
+	if len(ups) != 2 || ups[1] != want {
+		t.Fatalf("teardown must recreate the service from the project files only, so that XDEBUG_MODE=off comes back: want %q, got %v", want, ups)
 	}
 }
 
