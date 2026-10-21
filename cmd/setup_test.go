@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,12 +30,13 @@ func gitProject(t *testing.T) string {
 	return dir
 }
 
-type dockerCall struct{ args string }
+type dockerCall struct{ args, checked string }
 
 const xdebugConnectMessage = "Xdebug: [Step Debug] Could not connect to debugging client. Tried: host.docker.internal:9003 (through xdebug.client_host/xdebug.client_port).\n"
 
 type fakeStack struct {
-	scanDir string
+	scanDir   string
+	configErr string
 }
 
 func fakeDocker(t *testing.T) *[]dockerCall {
@@ -45,27 +47,34 @@ func fakeDocker(t *testing.T) *[]dockerCall {
 func fakeDockerFor(t *testing.T, stack fakeStack) *[]dockerCall {
 	t.Helper()
 	var calls []dockerCall
-	respond := func(args []string) (string, string) {
+	respond := func(args []string) (string, string, error) {
 		joined := strings.Join(args, " ")
-		calls = append(calls, dockerCall{joined})
+		call := dockerCall{args: joined}
+		defer func() { calls = append(calls, call) }()
 		switch {
 		case strings.Contains(joined, "ps --services"):
-			return "php\nnginx\n", ""
+			return "php\nnginx\n", "", nil
 		case strings.Contains(joined, "php --ini"):
-			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: " + stack.scanDir + "\n", xdebugConnectMessage
+			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: " + stack.scanDir + "\n", xdebugConnectMessage, nil
 		case strings.Contains(joined, "php -r"):
-			return "debug|1", xdebugConnectMessage
+			return "debug|1", xdebugConnectMessage, nil
+		case strings.HasSuffix(joined, " config -q"):
+			data, _ := os.ReadFile(args[len(args)-3])
+			call.checked = string(data)
+			if stack.configErr != "" {
+				return "", stack.configErr + "\n", errors.New("exit status 1")
+			}
 		}
-		return "", ""
+		return "", "", nil
 	}
 	origExec, origOutput := dockerExec, dockerOutput
 	dockerExec = func(dir string, args ...string) (string, error) {
-		stdout, stderr := respond(args)
-		return stdout + stderr, nil
+		stdout, stderr, err := respond(args)
+		return stdout + stderr, err
 	}
 	dockerOutput = func(dir string, args ...string) (string, error) {
-		stdout, _ := respond(args)
-		return stdout, nil
+		stdout, _, err := respond(args)
+		return stdout, err
 	}
 	t.Cleanup(func() { dockerExec, dockerOutput = origExec, origOutput })
 	return &calls
@@ -198,6 +207,105 @@ func TestSetup_FailsWhenPHPScansNoIniDirectory(t *testing.T) {
 	}
 	if files := filesUnder(t, home); len(files) != 0 {
 		t.Fatalf("nothing should be written, got %v", files)
+	}
+}
+
+const composeRejection = `service "php" has an invalid volume: invalid spec: /s/xdebug.ini::/usr/local/etc/php/app.conf.d/zz-legacy-map.ini:ro: empty section between colons`
+
+func TestSetup_ComposeRejectsTheOverlay_NothingWrittenNoUp(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	home := t.TempDir()
+	t.Setenv("LEGACY_MAP_HOME", home)
+	calls := fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/conf.d", configErr: composeRejection})
+	err := runSetup(setupCmd, nil)
+	if err == nil || !strings.Contains(err.Error(), composeRejection) {
+		t.Fatalf("setup should fail and cite the docker compose error, got %v", err)
+	}
+	if ups := upCalls(*calls); len(ups) != 0 {
+		t.Fatalf("no docker compose up expected, got %v", ups)
+	}
+	if files := filesUnder(t, home); len(files) != 0 {
+		t.Fatalf("nothing should be written, got %v", files)
+	}
+	state, _ := overlay.StateDirFor(dir)
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatalf("state dir %s should not exist: %v", state, err)
+	}
+}
+
+func TestSetup_ComposeRejectsTheOverlay_PreviousSetupLeftAsIs(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	home := t.TempDir()
+	t.Setenv("LEGACY_MAP_HOME", home)
+	fakeDocker(t)
+	if err := runSetup(setupCmd, nil); err != nil {
+		t.Fatalf("first setup: %v", err)
+	}
+	read := func() map[string]string {
+		m := map[string]string{}
+		for _, f := range filesUnder(t, home) {
+			data, _ := os.ReadFile(f)
+			m[f] = string(data)
+		}
+		return m
+	}
+	before := read()
+	calls := fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/app.conf.d", configErr: composeRejection})
+	if err := runSetup(setupCmd, nil); err == nil {
+		t.Fatal("second setup should fail")
+	}
+	if ups := upCalls(*calls); len(ups) != 0 {
+		t.Fatalf("no docker compose up expected, got %v", ups)
+	}
+	after := read()
+	if len(after) != len(before) {
+		t.Fatalf("files changed: before %v, after %v", before, after)
+	}
+	for f, data := range before {
+		if after[f] != data {
+			t.Fatalf("%s changed:\n%s\n→\n%s", f, data, after[f])
+		}
+	}
+}
+
+func TestSetup_ChecksTheRenderedOverlayBeforeWritingAndUp(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
+	calls := fakeDocker(t)
+	if err := runSetup(setupCmd, nil); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	state, _ := overlay.StateDirFor(dir)
+	configAt, upAt := -1, -1
+	for i, c := range *calls {
+		switch {
+		case strings.HasSuffix(c.args, " config -q"):
+			configAt = i
+		case strings.Contains(c.args, " up -d "):
+			upAt = i
+		}
+	}
+	if configAt < 0 || upAt < configAt {
+		t.Fatalf("docker compose config -q must run before up, calls %v", *calls)
+	}
+	config := (*calls)[configAt]
+	project := "compose -f " + filepath.Join(dir, "compose.yaml") + " -f " + filepath.Join(dir, "compose.override.yml") + " -f "
+	staged := strings.TrimSuffix(strings.TrimPrefix(config.args, project), " config -q")
+	if !strings.HasPrefix(config.args, project) || strings.Contains(staged, " ") || filepath.Base(staged) != overlay.OverrideName {
+		t.Fatalf("config should check the project files plus the rendered override, got %q", config.args)
+	}
+	if strings.HasPrefix(staged, state+string(filepath.Separator)) {
+		t.Fatalf("the override should be checked before it is written to the state dir, got %s", staged)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("the temporary overlay %s should be gone: %v", staged, err)
+	}
+	final, err := os.ReadFile(filepath.Join(state, overlay.OverrideName))
+	if err != nil || config.checked == "" || config.checked != string(final) {
+		t.Fatalf("the override written must be the one checked: checked\n%s\nwritten (%v)\n%s", config.checked, err, final)
 	}
 }
 

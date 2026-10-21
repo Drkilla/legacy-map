@@ -163,18 +163,28 @@ func TakeProof(root string) (Proof, error) {
 	return Proof{StatusSHA: hex.EncodeToString(s[:]), DiffSHA: hex.EncodeToString(d[:])}, nil
 }
 
-func WriteFiles(p Plan, st State) error {
-	if err := os.MkdirAll(p.StateDir, 0o755); err != nil {
-		return err
+func Stage(p Plan, st State) (string, error) {
+	parent := filepath.Dir(p.StateDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", err
 	}
-	if err := os.MkdirAll(p.TraceDir, 0o777); err != nil {
-		return err
+	dir, err := os.MkdirTemp(parent, "."+filepath.Base(p.StateDir)+"-")
+	if err != nil {
+		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(p.StateDir, ININame), []byte(RenderINI(p)), 0o644); err != nil {
+	if err := writeFiles(dir, p, st); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+func writeFiles(dir string, p Plan, st State) error {
+	if err := os.WriteFile(filepath.Join(dir, ININame), []byte(RenderINI(p)), 0o644); err != nil {
 		return err
 	}
 	if p.Service != "" {
-		if err := os.WriteFile(filepath.Join(p.StateDir, OverrideName), []byte(RenderComposeOverride(p)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, OverrideName), []byte(RenderComposeOverride(p)), 0o644); err != nil {
 			return err
 		}
 	}
@@ -182,7 +192,19 @@ func WriteFiles(p Plan, st State) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(p.StateDir, StateName), data, 0o644)
+	return os.WriteFile(filepath.Join(dir, StateName), data, 0o644)
+}
+
+func Commit(stage string, p Plan) error {
+	if err := os.MkdirAll(p.StateDir, 0o755); err != nil {
+		return err
+	}
+	for _, name := range []string{ININame, OverrideName, StateName} {
+		if err := os.Rename(filepath.Join(stage, name), filepath.Join(p.StateDir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return os.MkdirAll(p.TraceDir, 0o777)
 }
 
 func ReadState(stateDir string) (State, error) {

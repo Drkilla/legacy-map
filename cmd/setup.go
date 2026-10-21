@@ -31,7 +31,9 @@ var setupCmd = &cobra.Command{
 	Short: "Enable XDebug tracing on a Docker Compose service without touching any project file",
 	Long: `Writes an XDebug ini and a compose override outside the project (in the legacy-map
 state directory of this project), then recreates the PHP service with
-docker compose -f <project files> -f <override> up -d <service>.
+docker compose -f <project files> -f <override> up -d <service>. The overlay is
+rendered in a temporary directory and checked with docker compose config first:
+if compose rejects it, nothing is written and the service is not recreated.
 
 Tracing starts on the XDEBUG_TRACE trigger only. If the service had the step
 debugger always on (xdebug.mode=debug, start_with_request=yes), it stays on
@@ -154,10 +156,19 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	if proofErr == nil {
 		st.Proof = &proof
 	}
-	if err := overlay.WriteFiles(plan, st); err != nil {
+	stage, err := overlay.Stage(plan, st)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "✓ Overlay written to %s (xdebug.ini, compose.override.yaml)\n", stateDir)
+	defer os.RemoveAll(stage)
+	checked := append(append([]string(nil), files...), filepath.Join(stage, overlay.OverrideName))
+	if out, err := dockerExec(root, composeArgs(checked, "config", "-q")...); err != nil {
+		return fmt.Errorf("docker compose config rejects the overlay (nothing written to %s, %s not recreated): %v\n%s", stateDir, service, err, strings.TrimSpace(out))
+	}
+	if err := overlay.Commit(stage, plan); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "✓ Overlay accepted by docker compose config and written to %s (xdebug.ini, compose.override.yaml)\n", stateDir)
 	fmt.Fprintf(os.Stderr, "  service %s, ini loaded from %s/zz-legacy-map.ini, traces %s → %s\n", service, scanDir, flagSetupContainerTraceDir, traceDir)
 	if keepDebug {
 		fmt.Fprintf(os.Stderr, "  step debugger kept (xdebug.mode=debug,trace%s)\n", map[bool]string{true: ", XDEBUG_SESSION set: debug stays on for every request", false: ""}[debugSession != ""])
