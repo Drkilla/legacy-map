@@ -62,6 +62,29 @@ func TestRenderComposeOverride(t *testing.T) {
 	}
 }
 
+func TestResolveScanDir_LastNonEmptyElement(t *testing.T) {
+	for value, want := range map[string]string{
+		":/x":                              "/x",
+		"/a:/b":                            "/b",
+		"/x:":                              "/x",
+		"/x":                               "/x",
+		" :/usr/local/etc/php/app.conf.d ": "/usr/local/etc/php/app.conf.d",
+	} {
+		got, err := ResolveScanDir(value)
+		if err != nil || got != want {
+			t.Errorf("ResolveScanDir(%q) = %q, %v; want %q", value, got, err, want)
+		}
+	}
+}
+
+func TestResolveScanDir_NoDirectoryIsAnError(t *testing.T) {
+	for _, value := range []string{"", "   ", "(none)", ":", "::"} {
+		if got, err := ResolveScanDir(value); err == nil {
+			t.Errorf("ResolveScanDir(%q) = %q, want an error: PHP names no directory where a mounted ini would be loaded", value, got)
+		}
+	}
+}
+
 func TestDetectComposeFiles(t *testing.T) {
 	dir := t.TempDir()
 	if got := DetectComposeFiles(dir, ""); got != nil {

@@ -109,8 +109,10 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	scanDir := "/usr/local/etc/php/conf.d"
 	if out, err := dockerOutput(root, composeArgs(files, "exec", "-T", service, "php", "--ini")...); err == nil {
 		for _, line := range strings.Split(out, "\n") {
-			if v, ok := strings.CutPrefix(line, "Scan for additional .ini files in:"); ok && strings.TrimSpace(v) != "" && strings.TrimSpace(v) != "(none)" {
-				scanDir = strings.TrimSpace(v)
+			if v, ok := strings.CutPrefix(line, "Scan for additional .ini files in:"); ok {
+				if scanDir, err = overlay.ResolveScanDir(v); err != nil {
+					return fmt.Errorf("service %s: %w (nothing written, service not recreated)", service, err)
+				}
 			}
 		}
 	}

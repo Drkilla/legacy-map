@@ -33,7 +33,16 @@ type dockerCall struct{ args string }
 
 const xdebugConnectMessage = "Xdebug: [Step Debug] Could not connect to debugging client. Tried: host.docker.internal:9003 (through xdebug.client_host/xdebug.client_port).\n"
 
+type fakeStack struct {
+	scanDir string
+}
+
 func fakeDocker(t *testing.T) *[]dockerCall {
+	t.Helper()
+	return fakeDockerFor(t, fakeStack{scanDir: "/usr/local/etc/php/conf.d"})
+}
+
+func fakeDockerFor(t *testing.T, stack fakeStack) *[]dockerCall {
 	t.Helper()
 	var calls []dockerCall
 	respond := func(args []string) (string, string) {
@@ -43,7 +52,7 @@ func fakeDocker(t *testing.T) *[]dockerCall {
 		case strings.Contains(joined, "ps --services"):
 			return "php\nnginx\n", ""
 		case strings.Contains(joined, "php --ini"):
-			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: /usr/local/etc/php/conf.d\n", xdebugConnectMessage
+			return "Configuration File (php.ini) Path: /usr/local/etc/php\nScan for additional .ini files in: " + stack.scanDir + "\n", xdebugConnectMessage
 		case strings.Contains(joined, "php -r"):
 			return "debug|1", xdebugConnectMessage
 		}
@@ -130,6 +139,65 @@ func TestSetup_KeepsTheDebuggerOnWhenXdebugPrintsAConnectionError(t *testing.T) 
 	}
 	if !strings.Contains(string(data), `XDEBUG_SESSION: "PHPSTORM"`) || !strings.Contains(string(data), `XDEBUG_MODE: "debug,trace"`) {
 		t.Fatalf("debug was always on (start_with_request=1): the override should keep it on, got\n%s", data)
+	}
+}
+
+func upCalls(calls []dockerCall) []string {
+	var ups []string
+	for _, c := range calls {
+		if strings.Contains(c.args, " up -d ") {
+			ups = append(ups, c.args)
+		}
+	}
+	return ups
+}
+
+func filesUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	var files []string
+	filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	return files
+}
+
+func TestSetup_MountsTheIniInTheLastScannedDirectory(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
+	fakeDockerFor(t, fakeStack{scanDir: ":/usr/local/etc/php/app.conf.d"})
+	if err := runSetup(setupCmd, nil); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	state, _ := overlay.StateDirFor(dir)
+	data, err := os.ReadFile(filepath.Join(state, overlay.OverrideName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "      - " + filepath.Join(state, overlay.ININame) + ":/usr/local/etc/php/app.conf.d/zz-legacy-map.ini:ro\n"
+	if !strings.Contains(string(data), want) {
+		t.Fatalf("PHP_INI_SCAN_DIR=:/usr/local/etc/php/app.conf.d: the ini should be mounted as\n%sgot\n%s", want, data)
+	}
+}
+
+func TestSetup_FailsWhenPHPScansNoIniDirectory(t *testing.T) {
+	dir := gitProject(t)
+	chdir(t, dir)
+	home := t.TempDir()
+	t.Setenv("LEGACY_MAP_HOME", home)
+	calls := fakeDockerFor(t, fakeStack{scanDir: "(none)"})
+	err := runSetup(setupCmd, nil)
+	if err == nil || !strings.Contains(err.Error(), "(none)") {
+		t.Fatalf("setup should fail and cite what php --ini reported, got %v", err)
+	}
+	if ups := upCalls(*calls); len(ups) != 0 {
+		t.Fatalf("no docker compose up expected, got %v", ups)
+	}
+	if files := filesUnder(t, home); len(files) != 0 {
+		t.Fatalf("nothing should be written, got %v", files)
 	}
 }
 

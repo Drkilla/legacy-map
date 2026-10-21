@@ -99,6 +99,19 @@ func RenderComposeOverride(p Plan) string {
 	return b.String()
 }
 
+func ResolveScanDir(value string) (string, error) {
+	v := strings.TrimSpace(value)
+	if v != "(none)" {
+		dirs := strings.Split(v, ":")
+		for i := len(dirs) - 1; i >= 0; i-- {
+			if dirs[i] != "" {
+				return dirs[i], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("php --ini names no additional ini directory (Scan for additional .ini files in: %q): an ini mounted by legacy-map would not be loaded", v)
+}
+
 func DetectComposeFiles(root, composeFileEnv string) []string {
 	if composeFileEnv != "" {
 		var files []string

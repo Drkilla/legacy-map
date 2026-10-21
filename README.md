@@ -61,7 +61,7 @@ legacy-map setup --service php     # Docker Compose projects
 legacy-map doctor                  # explains anything that still blocks tracing
 ```
 
-`setup` writes an XDebug ini and a compose override **outside the project** (in the legacy-map state directory of this project, under your user cache directory) and recreates the PHP service with them. No project file is modified; `legacy-map teardown` recreates the service without the overlay and checks that `git status` and `git diff` are byte-identical to before. Tracing starts on the `XDEBUG_TRACE` trigger only; if the step debugger was always on, it stays on.
+`setup` writes an XDebug ini and a compose override **outside the project** (in the legacy-map state directory of this project, under your user cache directory) and recreates the PHP service with them. The ini goes to the last directory of `PHP_INI_SCAN_DIR` reported by `php --ini`; when PHP names none, setup stops before writing anything. No project file is modified; `legacy-map teardown` recreates the service without the overlay and checks that `git status` and `git diff` are byte-identical to before. Tracing starts on the `XDEBUG_TRACE` trigger only; if the step debugger was always on, it stays on.
 
 For a local PHP (no Docker), `legacy-map init` writes the same ini in the state directory and tells you how to load it.
 
