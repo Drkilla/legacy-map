@@ -1,0 +1,7 @@
+services:
+  classic:
+    environment:
+      PHP_INI_SCAN_DIR: ":/usr/local/etc/php/app.conf.d"
+      XDEBUG_MODE: "off"
+    volumes:
+      - ./xdebug-traces:/tmp/xdebug-traces
