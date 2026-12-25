@@ -44,7 +44,7 @@ func FlattenStats(root *CallNode) map[string]FunctionStat {
 		if n.RepeatCount > 1 {
 			factor *= n.RepeatCount
 		}
-		if !strings.HasPrefix(n.FunctionName, "[") {
+		if !n.External && !strings.HasPrefix(n.FunctionName, "[") {
 			calls := n.CallCount
 			if calls == 0 {
 				calls = 1

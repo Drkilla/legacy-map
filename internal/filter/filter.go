@@ -63,11 +63,14 @@ type Config struct {
 	VendorPath string
 	// KeepInternal keeps PHP internal functions if true (disables layer 1).
 	KeepInternal bool
+	Focus        []string
+	excluded     []string
 }
 
 // NewDefaultConfig returns a Config with the default exclusion and app prefix lists.
 func NewDefaultConfig() *Config {
 	return &Config{
+		excluded:           append([]string(nil), DefaultExcludedNamespaces...),
 		ExcludedNamespaces: NewTrie(DefaultExcludedNamespaces),
 		ExcludedFunctions:  DefaultExcludedFunctions,
 		AppPrefixes:        NewTrie(DefaultAppPrefixes),
@@ -78,6 +81,7 @@ func NewDefaultConfig() *Config {
 // NewConfig builds a Config from explicit namespace lists.
 func NewConfig(excluded, appPrefixes []string) *Config {
 	return &Config{
+		excluded:           append([]string(nil), excluded...),
 		ExcludedNamespaces: NewTrie(excluded),
 		ExcludedFunctions:  DefaultExcludedFunctions,
 		AppPrefixes:        NewTrie(appPrefixes),
@@ -170,11 +174,22 @@ type StreamKeeper struct {
 	// keptAppAtLevel tracks whether the most recent kept entry at each
 	// stack depth was application code.
 	keptAppAtLevel map[int]bool
+	focusLevel     int
+	Stats          StreamStats
+}
+
+type StreamStats struct {
+	RawCalls            int
+	DroppedInternal     int
+	DroppedExcluded     int
+	KeptBoundary        int
+	KeptFocus           int
+	ExcludedByNamespace map[string]int
 }
 
 // NewStreamKeeper creates a StreamKeeper for this config.
 func (c *Config) NewStreamKeeper() *StreamKeeper {
-	return &StreamKeeper{cfg: c, keptAppAtLevel: map[int]bool{}}
+	return &StreamKeeper{cfg: c, keptAppAtLevel: map[int]bool{}, Stats: StreamStats{ExcludedByNamespace: map[string]int{}}}
 }
 
 // Keep reports whether a streamed entry should be retained.
@@ -183,14 +198,35 @@ func (k *StreamKeeper) Keep(e parser.TraceEntry) bool {
 	if !e.IsEntry {
 		return true
 	}
+	k.Stats.RawCalls++
+
+	if k.focusLevel > 0 && e.Level <= k.focusLevel {
+		k.focusLevel = 0
+	}
+	inFocus := k.focusLevel > 0
+	if !inFocus && k.cfg.IsFocus(e.FunctionName) {
+		k.focusLevel = e.Level
+		inFocus = true
+	}
 
 	keep := k.cfg.ShouldKeep(e)
 	isApp := keep && k.cfg.IsAppCode(e.FunctionName)
 
-	// Excluded vendor call made directly from app code → keep it so the
-	// tree builder can record it as an external call
 	if !keep && k.keptAppAtLevel[e.Level-1] && k.cfg.IsExcluded(e.FunctionName) {
 		keep = true
+		k.Stats.KeptBoundary++
+	}
+	if !keep && inFocus && e.UserDefined {
+		keep = true
+		k.Stats.KeptFocus++
+	}
+	if !keep {
+		if !e.UserDefined && !k.cfg.KeepInternal {
+			k.Stats.DroppedInternal++
+		} else {
+			k.Stats.DroppedExcluded++
+			k.Stats.ExcludedByNamespace[topNamespace(e.FunctionName)]++
+		}
 	}
 
 	k.keptAppAtLevel[e.Level] = isApp
@@ -230,4 +266,49 @@ func isVendorClosure(funcName, vendorPath string) bool {
 		return false
 	}
 	return strings.Contains(funcName, vendorPath)
+}
+
+func normalizeCallName(name string) string {
+	return strings.ReplaceAll(name, "::", "->")
+}
+
+func (c *Config) WithFocus(patterns []string) *Config {
+	cp := *c
+	cp.Focus = nil
+	for _, p := range patterns {
+		if p = strings.TrimSpace(p); p != "" {
+			cp.Focus = append(cp.Focus, normalizeCallName(p))
+		}
+	}
+	return &cp
+}
+
+func (c *Config) WithExcluded(extra []string) *Config {
+	if len(extra) == 0 {
+		return c
+	}
+	cp := *c
+	cp.excluded = append(append([]string(nil), c.excluded...), extra...)
+	cp.ExcludedNamespaces = NewTrie(cp.excluded)
+	return &cp
+}
+
+func (c *Config) IsFocus(funcName string) bool {
+	if len(c.Focus) == 0 {
+		return false
+	}
+	name := normalizeCallName(funcName)
+	for _, p := range c.Focus {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func topNamespace(funcName string) string {
+	if idx := strings.Index(funcName, `\`); idx != -1 {
+		return funcName[:idx+1]
+	}
+	return funcName
 }

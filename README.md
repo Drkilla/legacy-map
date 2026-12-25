@@ -57,16 +57,18 @@ Windows binaries are available on the [releases page](https://github.com/drkilla
 
 ```bash
 cd /your/symfony/project
-legacy-map init
-# Follow the displayed instructions
+legacy-map setup --service php     # Docker Compose projects
+legacy-map doctor                  # explains anything that still blocks tracing
 ```
 
-`init` detects your environment (Docker or local), checks if XDebug is installed, generates the config, and guides you step by step.
+`setup` writes an XDebug ini and a compose override **outside the project** (in the legacy-map state directory of this project, under your user cache directory) and recreates the PHP service with them. The ini goes to the last directory of `PHP_INI_SCAN_DIR` reported by `php --ini`; when PHP names none, setup stops before writing anything. The overlay is rendered in a temporary directory and checked with `docker compose config` first: if compose rejects it, nothing is written and the service is not recreated. `XDEBUG_MODE` is set on the service, since an `XDEBUG_MODE=off` in the container environment would override the `xdebug.mode` of the ini; teardown brings the original value back. No project file is modified; `legacy-map teardown` recreates the service without the overlay and checks that `git status` and `git diff` are byte-identical to before. Tracing starts on the `XDEBUG_TRACE` trigger only; if the step debugger was always on, it stays on.
+
+For a local PHP (no Docker), `legacy-map init` writes the same ini in the state directory and tells you how to load it.
 
 ### 3. Connect Claude Code
 
 ```bash
-legacy-map setup-mcp ./xdebug-traces
+legacy-map setup-mcp <trace directory printed by setup>
 ```
 
 ### 4. Use
@@ -94,13 +96,40 @@ Claude uses the `trigger_trace` MCP tool to fire the HTTP request with XDebug tr
 ## Commands
 
 ```bash
-legacy-map init                    # Setup XDebug + trace directory + install guide
-legacy-map parse <file.xt[.gz]>    # Parse a trace → JSON/tree/mermaid/markdown
+legacy-map setup / teardown        # Enable / remove tracing on a compose service, no project file touched
+legacy-map doctor                  # Why tracing does not work here, and what to change
+legacy-map init                    # Local PHP: write the XDebug ini in the state directory
+legacy-map run -- php <script> …   # Trace a PHP command (PHPUnit test, console command, consumer)
+legacy-map ingest <file.xt[.gz]>   # Ingest a trace produced elsewhere (masked artifact, raw deleted)
+legacy-map parse <file.xt[.gz]>    # Parse a trace → JSON/tree/mermaid/markdown (read-only)
 legacy-map diff <a.xt> <b.xt>      # Compare two traces (flow changes, N+1s)
-legacy-map watch <dir>             # Watch and parse continuously
+legacy-map watch <dir>             # Watch and ingest continuously
 legacy-map serve <dir>             # Watcher + MCP server (for Claude Code)
 legacy-map setup-mcp <dir>         # Configure Claude Code automatically
 ```
+
+### Tracing a command, a test, a consumer
+
+```bash
+legacy-map run -- php vendor/bin/phpunit --filter DeleteOrderItemFromCartTest
+legacy-map run --compose-service php -- php bin/console app:cart:recalculate 7
+```
+
+`run` passes the XDebug settings as `php -d` flags and `XDEBUG_MODE`/`XDEBUG_TRIGGER` for that process only, warms the Symfony cache first (`bin/console cache:warmup`, untraced, `--warmup=none` to skip), waits for the trace of its run id, ingests it and returns the exit status of the command. PHPUnit internals are filtered out (`phpunit` preset) and the test method is the first node.
+
+### Values, secrets and retention
+
+Parameters and return values are masked by default: numbers, booleans and null are shown, strings, arrays and objects are reduced to their type (`string(19)`, `array(3)`, `object(App\Entity\Order)`), query values of URIs are masked. `--reveal` shows strings inside `--focus` subtrees only, and known secret shapes (sensitive keys, bearer tokens, API keys, JWT, URL credentials, emails, identifiers mixing letters and digits) stay redacted even then.
+
+`watch`, `serve`, `run` and `ingest` delete the raw `.xt` once it is ingested and keep only the masked result in `<trace dir>/.legacy-map/artifacts/` (reloaded on restart); `--keep-raw` keeps the raw file. `parse` never deletes anything.
+
+### Focus on a vendor call
+
+```bash
+legacy-map parse --focus='Sylius\Component\Core\OrderProcessing\OrderPaymentProcessor::process' trace.xt
+```
+
+The focused call and everything it calls are kept, vendor and excluded namespaces included, with their (masked) values, never collapsed. Every JSON result carries `schema_version`, a `filter_report` (calls dropped per rule) and `warnings` (no return value captured, container recompiled during the trace, partial trace).
 
 ### Human-readable output (no LLM required)
 
@@ -140,8 +169,9 @@ Perfect for verifying that a refactor kept the same execution flow, or spotting 
 # Override explicitly if needed:
 legacy-map parse --app-ns=Acme\\ trace.xt
 
-# Framework preset: adds common excludes (laravel → Illuminate\, Carbon\, ...)
+# Framework presets: add common excludes (laravel → Illuminate\, Carbon\, ...; phpunit → PHPUnit\, SebastianBergmann\, ...)
 legacy-map parse --preset=laravel trace.xt
+legacy-map parse --preset=symfony,phpunit trace.xt
 
 # Exclude additional namespaces
 legacy-map parse --exclude-ns=Sentry\\,Jean85\\ trace.xt
@@ -149,7 +179,7 @@ legacy-map parse --exclude-ns=Sentry\\,Jean85\\ trace.xt
 # Pretty-print JSON (default: compact)
 legacy-map parse --pretty trace.xt
 
-# Control return values: truncate (default), type (type only), none (omit)
+# Control return values: value (default, masked), type (type only), none (omit)
 legacy-map parse --returns=type trace.xt
 legacy-map parse --returns=none trace.xt
 
@@ -158,6 +188,13 @@ legacy-map parse --no-collapse trace.xt
 
 # HTTP timeout for slow endpoints (default: 30s)
 legacy-map serve --http-timeout=60 ./xdebug-traces
+
+# Large traces: keep waiting while the trace of a run is written/parsed (default 300s);
+# a file without TRACE END is ingested as a partial snapshot after --stall-timeout seconds without growth
+legacy-map serve --ingest-wait=600 --stall-timeout=10 ./xdebug-traces
+
+# trace_command runs PHP in this compose service
+legacy-map serve --compose-service=php ./xdebug-traces
 ```
 
 ### Output optimization
@@ -171,10 +208,15 @@ On large traces (1000+ nodes), the default settings optimize for LLM consumption
 
 | Tool | Description |
 |------|-------------|
-| `trigger_trace` | Trigger an HTTP request with XDebug and return the filtered call tree |
-| `list_traces` | List traces in memory with metadata |
-| `get_last_trace` | Return the N most recent complete traces |
+| `trigger_trace` | Trigger an HTTP request with XDebug and return the call tree of that request (run id correlation, untraced warm-up first, optional `focus`) |
+| `trace_command` | Run a PHP script of the project (PHPUnit test, console command) with XDebug and return its call tree |
+| `list_traces` | List traces with metadata, including the ones still being ingested |
+| `get_last_trace` | Return the N most recent traces, or the trace of a `run_id` |
 | `get_trace_by_uri` | Find traces by URI pattern |
+
+`trigger_trace` sends a unique run id as the `XDEBUG_TRACE` trigger value; XDebug copies it into the file name through `%R`, so the returned trace is always the one of this request, even with concurrent traffic. When nothing comes back, the message names the watched directory, the run id and the likely causes; `legacy-map doctor` gives the full diagnosis.
+
+FrankenPHP worker mode: XDebug decides to trace once per worker, not per request, so request triggers are ignored there. Trace in a classic (non-worker) service for now.
 
 ## What the filtering eliminates
 
@@ -205,6 +247,8 @@ Claude produces for each endpoint:
 ## Troubleshooting
 
 ### No traces appearing
+
+Run `legacy-map doctor` first: it checks XDebug, the effective mode (`XDEBUG_MODE` overrides the ini), the trace format, XDebug 2 settings silently ignored, the trigger mode, FrankenPHP worker mode, whether the directory XDebug writes to is the one legacy-map reads, and whether the Symfony cache is cold.
 
 **XDebug not installed:**
 ```bash
