@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -u
+# Runs every scenario, then checks what they printed.
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../.." && pwd)"
@@ -37,4 +38,5 @@ if [ "${#failed[@]}" -gt 0 ]; then
     printf 'FAILED %s\n' "${failed[@]}"
     exit 1
 fi
+"$here/check.sh" "$logs" || exit 1
 echo "all scenarios passed"

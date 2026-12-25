@@ -23,7 +23,7 @@ run_case() {
         sleep 1
     done
     rm -f "$dir"/traces/*
-    [ -f "$dir/log/xdebug.log" ] && : > "$dir/log/xdebug.log"
+    docker exec lm-p4 sh -c '[ ! -f /tmp/xdebug-log/xdebug.log ] || : > /tmp/xdebug-log/xdebug.log'
     for req in "$@"; do
         case "$req" in
             plain) curl -s -o /dev/null "http://127.0.0.1:$port/ping" ;;

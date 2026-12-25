@@ -55,5 +55,8 @@ export LEGACY_MAP_BIN=/tmp/legacy-map
 | `p8-sensitive-data.sh` | P8 | Secrets and identifiers in every output and on disk after ingestion |
 | `p9-doctor.sh` | P3, P9 | `legacy-map doctor` on each reproduced failure |
 
+`run-all.sh` runs every scenario and `check.sh` fails on an unexpected result. The `E2E` workflow does it
+on GitHub: from the Actions tab, or on a pull request touching `e2e/`.
+
 Helpers: `lib.sh` (service lifecycle, traced requests), `mcp_client.py` (stdio MCP client driving
 `legacy-map serve`), `measure.py` (elapsed time and max RSS of a command).
