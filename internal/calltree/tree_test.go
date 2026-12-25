@@ -60,7 +60,7 @@ func assertNoExcluded(t *testing.T, node *CallNode, cfg *filter.Config) {
 		return
 	}
 	for _, child := range node.Children {
-		if cfg.IsExcluded(child.FunctionName) {
+		if cfg.IsExcluded(child.FunctionName) && !child.External {
 			t.Errorf("excluded function in tree: %s", child.FunctionName)
 		}
 		if child.FunctionName == "strlen" || child.FunctionName == "array_map" {
@@ -726,7 +726,7 @@ func TestBuildFromFiltered_StreamPipeline_ExternalCalls(t *testing.T) {
 	}
 
 	// The vendor nodes themselves must NOT appear as tree nodes
-	if findNode(result.CallTree, `Doctrine\ORM\EntityManagerInterface->persist`) != nil {
+	if n := findNode(result.CallTree, `Doctrine\ORM\EntityManagerInterface->persist`); n != nil && !n.External {
 		t.Error("excluded vendor call should be an external call, not a tree node")
 	}
 	// Grandchildren of excluded vendor calls must not be kept

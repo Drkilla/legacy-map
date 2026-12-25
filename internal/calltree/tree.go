@@ -6,12 +6,14 @@ import (
 
 	"github.com/drkilla/legacy-map/internal/filter"
 	"github.com/drkilla/legacy-map/internal/parser"
+	"github.com/drkilla/legacy-map/internal/redact"
 )
 
 // BuildOptions controls post-processing of the call tree.
 type BuildOptions struct {
-	ReturnsMode string // "truncate" (default), "type", "none"
+	ReturnsMode string // "value" (default, masked), "type", "none"
 	Collapse    bool   // collapse trivial leaf calls (default: true)
+	Reveal      bool
 }
 
 // CallNode represents a single function call in the filtered call tree.
@@ -29,20 +31,50 @@ type CallNode struct {
 	CollapsedCalls []string    `json:"collapsed_calls,omitempty"` // unique method names when trivial calls are collapsed
 	Children       []*CallNode `json:"children,omitempty"`
 	ExternalCalls  []string    `json:"external_calls,omitempty"`
+	External       bool        `json:"external,omitempty"`
+	Focus          bool        `json:"focus,omitempty"`
+	inFocus        bool
 }
 
 // TraceResult is the top-level output for a parsed and filtered trace.
 type TraceResult struct {
-	Scenario      string        `json:"scenario,omitempty"`
-	Timestamp     string        `json:"timestamp"`
-	TraceFile     string        `json:"trace_file"`
-	HTTPMethod    string        `json:"http_method,omitempty"`
-	URI           string        `json:"uri,omitempty"`
-	TotalCalls    int           `json:"total_calls_raw"`
-	FilteredCalls int           `json:"total_calls_filtered"`
-	DurationMs    float64       `json:"duration_ms"`
-	CallTree      *CallNode     `json:"call_tree"`
-	ServicesUsed  []ServiceInfo `json:"services_involved"`
+	SchemaVersion    int           `json:"schema_version"`
+	Scenario         string        `json:"scenario,omitempty"`
+	Timestamp        string        `json:"timestamp"`
+	TraceFile        string        `json:"trace_file"`
+	RunID            string        `json:"run_id,omitempty"`
+	HTTPMethod       string        `json:"http_method,omitempty"`
+	URI              string        `json:"uri,omitempty"`
+	TotalCalls       int           `json:"total_calls_raw"`
+	FilteredCalls    int           `json:"total_calls_filtered"`
+	DurationMs       float64       `json:"duration_ms"`
+	Incomplete       bool          `json:"incomplete,omitempty"`
+	ContainerRebuild *RebuildInfo  `json:"container_rebuild,omitempty"`
+	Warnings         []string      `json:"warnings,omitempty"`
+	FilterReport     *FilterReport `json:"filter_report,omitempty"`
+	CallTree         *CallNode     `json:"call_tree"`
+	ServicesUsed     []ServiceInfo `json:"services_involved"`
+}
+
+const SchemaVersion = 2
+
+type FilterReport struct {
+	RawCalls                   int           `json:"raw_calls"`
+	DroppedInternal            int           `json:"dropped_internal"`
+	DroppedExcluded            int           `json:"dropped_excluded"`
+	KeptBoundaryCalls          int           `json:"kept_external_boundary_calls"`
+	KeptFocusCalls             int           `json:"kept_focus_calls"`
+	PromotedAppNodes           int           `json:"promoted_app_nodes"`
+	TrivialCallsCollapsed      int           `json:"collapsed_trivial_calls"`
+	RepeatedCallsMerged        int           `json:"merged_repeated_calls"`
+	IdenticalSubtreesCollapsed int           `json:"collapsed_identical_subtrees"`
+	ReturnLines                int           `json:"return_lines"`
+	TopExcludedPrefixes        []PrefixCount `json:"top_excluded_prefixes,omitempty"`
+}
+
+type PrefixCount struct {
+	Prefix string `json:"prefix"`
+	Calls  int    `json:"calls"`
 }
 
 // ServiceInfo describes a service/class discovered in the trace.
@@ -74,48 +106,41 @@ func BuildWithOptions(entries []parser.TraceEntry, cfg *filter.Config, totalRaw 
 		opts = &BuildOptions{ReturnsMode: "truncate", Collapse: true}
 	}
 
+	report := &FilterReport{RawCalls: totalRaw}
 	if len(entries) == 0 {
-		return &TraceResult{TotalCalls: totalRaw}
+		return &TraceResult{SchemaVersion: SchemaVersion, TotalCalls: totalRaw, FilterReport: report}
 	}
 
-	// Phase 1: build raw tree from entries using Level
 	root, totalEntries := buildRawTree(entries)
 	if totalRaw > 0 {
 		totalEntries = totalRaw
 	}
+	report.RawCalls = totalEntries
 
-	// Phase 2: convert to CallNode tree with filtering + collapse
-	callTree := convertNode(root, cfg, pathPrefix, opts.ReturnsMode)
+	b := &treeBuilder{cfg: cfg, pathPrefix: pathPrefix, returnsMode: opts.ReturnsMode, reveal: opts.Reveal, report: report}
+	callTree := b.convert(root)
 
-	// Phase 3: merge repeated sibling calls (e.g. registerBundles called 14x)
-	mergeRepeatedChildren(callTree)
+	report.RepeatedCallsMerged += mergeRepeatedChildrenCounting(callTree)
 
-	// Phase 4: collapse trivial leaf calls
 	if opts.Collapse {
-		collapseTrivialCalls(callTree)
+		report.TrivialCallsCollapsed += collapseTrivialCallsCounting(callTree)
+		report.IdenticalSubtreesCollapsed += collapseRepetitiveSubtreesCounting(callTree)
 	}
 
-	// Phase 4b: collapse repetitive subtrees (identical siblings → single representative)
-	if opts.Collapse {
-		collapseRepetitiveSubtrees(callTree)
-	}
-
-	// Phase 5: collect services
 	services := collectServices(callTree)
-
-	// Phase 6: count filtered entries
 	filteredCount := countNodes(callTree)
 
-	// Phase 7: compute total duration
 	var durationMs float64
 	if root.exitTime > 0 && root.entry.Timestamp > 0 {
 		durationMs = (root.exitTime - root.entry.Timestamp) * 1000
 	}
 
 	return &TraceResult{
+		SchemaVersion: SchemaVersion,
 		TotalCalls:    totalEntries,
 		FilteredCalls: filteredCount,
 		DurationMs:    durationMs,
+		FilterReport:  report,
 		CallTree:      callTree,
 		ServicesUsed:  services,
 	}
@@ -174,85 +199,86 @@ func buildRawTree(entries []parser.TraceEntry) (*buildNode, int) {
 	return root, totalEntries
 }
 
-// convertNode recursively converts a buildNode tree into a CallNode tree,
-// applying filter layer 3 (vendor collapse).
-func convertNode(bn *buildNode, cfg *filter.Config, pathPrefix string, returnsMode string) *CallNode {
+type treeBuilder struct {
+	cfg         *filter.Config
+	pathPrefix  string
+	returnsMode string
+	reveal      bool
+	report      *FilterReport
+}
+
+func (b *treeBuilder) convert(bn *buildNode) *CallNode {
 	if bn == nil {
 		return nil
 	}
 
-	// Skip the sentinel root — process its children directly
 	if bn.entry.FunctionName == "<root>" {
 		if len(bn.children) == 0 {
 			return nil
 		}
-		// Usually there's a single root ({main}), return it
 		if len(bn.children) == 1 {
-			return convertNode(bn.children[0], cfg, pathPrefix, returnsMode)
+			return b.convert(bn.children[0])
 		}
-		// Multiple roots (shouldn't happen normally): wrap them
 		node := &CallNode{FunctionName: "{root}"}
 		for _, child := range bn.children {
-			if cn := convertNode(child, cfg, pathPrefix, returnsMode); cn != nil {
+			if cn := b.convert(child); cn != nil {
 				node.Children = append(node.Children, cn)
 			}
 		}
 		return node
 	}
 
-	isApp := cfg.IsAppCode(bn.entry.FunctionName)
-	isExcluded := cfg.IsExcluded(bn.entry.FunctionName)
-	isInternal := !bn.entry.UserDefined
-
-	// Skip excluded namespace entries and internal functions entirely,
-	// but still recurse into children to find app code buried deeper
-	if isExcluded || isInternal {
-		return promoteAppChildren(bn, cfg, pathPrefix, returnsMode)
+	if b.cfg.IsFocus(bn.entry.FunctionName) {
+		return b.focusSubtree(bn, true)
 	}
 
-	// This is an app or non-excluded vendor node — build it
-	node := entryToCallNode(bn, pathPrefix, returnsMode)
-	extSeen := map[string]bool{} // dedup external calls
+	isApp := b.cfg.IsAppCode(bn.entry.FunctionName)
+	isExcluded := b.cfg.IsExcluded(bn.entry.FunctionName)
+	isInternal := !bn.entry.UserDefined
 
-	addExternal := func(name string) {
+	if isExcluded || isInternal {
+		promoted := b.promote(bn)
+		if len(promoted) == 0 {
+			return nil
+		}
+		return &CallNode{Children: promoted}
+	}
+
+	node := entryToCallNode(bn, b.pathPrefix, b.returnsMode, false)
+	extSeen := map[string]bool{}
+	addExternal := func(child *buildNode) {
+		name := child.entry.FunctionName
 		if !extSeen[name] {
 			extSeen[name] = true
 			node.ExternalCalls = append(node.ExternalCalls, name)
 		}
+		node.Children = append(node.Children, &CallNode{
+			FunctionName: name,
+			External:     true,
+			DurationMs:   duration(child),
+			Children:     b.promote(child),
+		})
 	}
 
 	for _, child := range bn.children {
-		childIsApp := cfg.IsAppCode(child.entry.FunctionName)
-		childIsExcluded := cfg.IsExcluded(child.entry.FunctionName)
+		name := child.entry.FunctionName
 		childIsInternal := !child.entry.UserDefined
-
-		if childIsApp {
-			// App child: recurse normally
-			if cn := convertNode(child, cfg, pathPrefix, returnsMode); cn != nil {
+		switch {
+		case b.cfg.IsFocus(name) && !childIsInternal:
+			node.Children = append(node.Children, b.focusSubtree(child, true))
+		case b.cfg.IsAppCode(name):
+			if cn := b.convert(child); cn != nil {
 				node.Children = append(node.Children, cn)
 			}
-		} else if childIsInternal || childIsExcluded {
-			// If parent is app code and child is an excluded vendor call,
-			// record it as an external call (layer 3 collapse), deduplicated
-			if isApp && childIsExcluded {
-				addExternal(child.entry.FunctionName)
-			}
-			// Still promote any app grandchildren buried inside
-			if promoted := promoteAppChildren(child, cfg, pathPrefix, returnsMode); promoted != nil {
-				if promoted.Children != nil {
-					node.Children = append(node.Children, promoted.Children...)
-				}
-			}
-		} else {
-			// Non-excluded vendor call from app code: collapse (layer 3)
-			// Keep the call reference but don't descend
-			if isApp {
-				addExternal(child.entry.FunctionName)
-			} else {
-				// vendor calling vendor (not excluded) — still recurse
-				if cn := convertNode(child, cfg, pathPrefix, returnsMode); cn != nil {
-					node.Children = append(node.Children, cn)
-				}
+		case childIsInternal:
+			node.Children = append(node.Children, b.promote(child)...)
+		case isApp:
+			addExternal(child)
+		case b.cfg.IsExcluded(name):
+			node.Children = append(node.Children, b.promote(child)...)
+		default:
+			if cn := b.convert(child); cn != nil {
+				node.Children = append(node.Children, cn)
 			}
 		}
 	}
@@ -260,50 +286,85 @@ func convertNode(bn *buildNode, cfg *filter.Config, pathPrefix string, returnsMo
 	return node
 }
 
-// promoteAppChildren finds app-code descendants inside a non-app subtree
-// and returns them as a virtual wrapper (or nil if none found).
-func promoteAppChildren(bn *buildNode, cfg *filter.Config, pathPrefix string, returnsMode string) *CallNode {
+func (b *treeBuilder) promote(bn *buildNode) []*CallNode {
 	var promoted []*CallNode
 	for _, child := range bn.children {
-		if cfg.IsAppCode(child.entry.FunctionName) {
-			if cn := convertNode(child, cfg, pathPrefix, returnsMode); cn != nil {
+		name := child.entry.FunctionName
+		switch {
+		case b.cfg.IsFocus(name) && child.entry.UserDefined:
+			promoted = append(promoted, b.focusSubtree(child, true))
+		case b.cfg.IsAppCode(name):
+			if cn := b.convert(child); cn != nil {
+				b.report.PromotedAppNodes++
 				promoted = append(promoted, cn)
 			}
-		} else {
-			// Recurse deeper
-			if wrapper := promoteAppChildren(child, cfg, pathPrefix, returnsMode); wrapper != nil {
-				promoted = append(promoted, wrapper.Children...)
-			}
+		default:
+			promoted = append(promoted, b.promote(child)...)
 		}
 	}
-	if len(promoted) == 0 {
-		return nil
+	return promoted
+}
+
+func (b *treeBuilder) focusSubtree(bn *buildNode, root bool) *CallNode {
+	node := entryToCallNode(bn, b.pathPrefix, b.returnsMode, b.reveal)
+	node.Focus = root
+	node.inFocus = true
+	node.Children = b.focusChildren(bn)
+	return node
+}
+
+func (b *treeBuilder) focusChildren(bn *buildNode) []*CallNode {
+	var out []*CallNode
+	for _, child := range bn.children {
+		if !child.entry.UserDefined {
+			out = append(out, b.focusChildren(child)...)
+			continue
+		}
+		out = append(out, b.focusSubtree(child, false))
 	}
-	return &CallNode{Children: promoted}
+	return out
+}
+
+func duration(bn *buildNode) float64 {
+	if bn.exitTime > 0 && bn.entry.Timestamp > 0 {
+		return (bn.exitTime - bn.entry.Timestamp) * 1000
+	}
+	return 0
 }
 
 // entryToCallNode creates a CallNode from a buildNode.
-func entryToCallNode(bn *buildNode, pathPrefix string, returnsMode string) *CallNode {
+func entryToCallNode(bn *buildNode, pathPrefix string, returnsMode string, reveal bool) *CallNode {
 	className, methodName := splitFunctionName(bn.entry.FunctionName)
-
-	var durationMs float64
-	if bn.exitTime > 0 && bn.entry.Timestamp > 0 {
-		durationMs = (bn.exitTime - bn.entry.Timestamp) * 1000
-	}
 
 	file := bn.entry.Filename
 	if pathPrefix != "" {
 		file = strings.TrimPrefix(file, pathPrefix)
 	}
 
+	value := redact.Mask
+	if reveal {
+		value = redact.Reveal
+	}
+
 	var retVal string
 	switch returnsMode {
 	case "none":
-		// omit
 	case "type":
-		retVal = ExtractType(bn.returnVal)
-	default: // "truncate"
-		retVal = truncate(bn.returnVal, maxValueLen)
+		if redact.Mask(bn.returnVal) == "masked" {
+			retVal = "masked"
+		} else {
+			retVal = ExtractType(bn.returnVal)
+		}
+	default:
+		retVal = value(bn.returnVal)
+	}
+
+	var params []string
+	if len(bn.entry.Params) > 0 {
+		params = make([]string, len(bn.entry.Params))
+		for i, p := range bn.entry.Params {
+			params[i] = value(p)
+		}
 	}
 
 	return &CallNode{
@@ -312,9 +373,9 @@ func entryToCallNode(bn *buildNode, pathPrefix string, returnsMode string) *Call
 		MethodName:   methodName,
 		File:         file,
 		Line:         bn.entry.LineNumber,
-		Params:       truncateStrings(bn.entry.Params, maxValueLen),
+		Params:       params,
 		ReturnValue:  retVal,
-		DurationMs:   durationMs,
+		DurationMs:   duration(bn),
 	}
 }
 
@@ -364,17 +425,6 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
-}
-
-func truncateStrings(ss []string, max int) []string {
-	if len(ss) == 0 {
-		return ss
-	}
-	out := make([]string, len(ss))
-	for i, s := range ss {
-		out[i] = truncate(s, max)
-	}
-	return out
 }
 
 // splitFunctionName extracts class and method from "Class->method" or "Class::method".
@@ -440,28 +490,31 @@ func countNodes(node *CallNode) int {
 		return 0
 	}
 	count := 1
+	if node.External {
+		count = 0
+	}
 	for _, child := range node.Children {
 		count += countNodes(child)
 	}
 	return count
 }
 
-// mergeRepeatedChildren collapses consecutive sibling calls to the same function.
-// e.g. 14 calls to registerBundles become a single node with CallCount=14,
-// duration summed, children merged, external calls deduplicated.
 func mergeRepeatedChildren(node *CallNode) {
-	if node == nil {
-		return
+	mergeRepeatedChildrenCounting(node)
+}
+
+func mergeRepeatedChildrenCounting(node *CallNode) int {
+	if node == nil || node.inFocus {
+		return 0
 	}
 
-	// First recurse into all children
+	merges := 0
 	for _, child := range node.Children {
-		mergeRepeatedChildren(child)
+		merges += mergeRepeatedChildrenCounting(child)
 	}
 
-	// Then merge consecutive siblings with the same FunctionName
 	if len(node.Children) < 2 {
-		return
+		return merges
 	}
 
 	merged := make([]*CallNode, 0, len(node.Children))
@@ -471,22 +524,17 @@ func mergeRepeatedChildren(node *CallNode) {
 		count := 1
 		totalDuration := current.DurationMs
 
-		// Collect all external calls into a dedup set
 		extSeen := map[string]bool{}
 		for _, e := range current.ExternalCalls {
 			extSeen[e] = true
 		}
 
-		// Look ahead for consecutive identical function names
 		j := i + 1
-		for j < len(node.Children) && node.Children[j].FunctionName == current.FunctionName {
+		for j < len(node.Children) && !current.inFocus && !node.Children[j].inFocus &&
+			node.Children[j].FunctionName == current.FunctionName && node.Children[j].External == current.External {
 			count++
 			totalDuration += node.Children[j].DurationMs
-
-			// Merge children from repeated calls into the first one
 			current.Children = append(current.Children, node.Children[j].Children...)
-
-			// Dedup external calls
 			for _, e := range node.Children[j].ExternalCalls {
 				if !extSeen[e] {
 					extSeen[e] = true
@@ -499,68 +547,83 @@ func mergeRepeatedChildren(node *CallNode) {
 		if count > 1 {
 			current.CallCount = count
 			current.DurationMs = totalDuration
+			merges += count - 1
 		}
 		merged = append(merged, current)
 		i = j
 	}
 
 	node.Children = merged
+	return merges
 }
 
-// collapseTrivialCalls replaces groups of trivial leaf children (getters, setters,
-// hydration methods) with a single summary node to reduce noise.
 func collapseTrivialCalls(node *CallNode) {
-	if node == nil || len(node.Children) == 0 {
-		return
+	collapseTrivialCallsCounting(node)
+}
+
+func collapseTrivialCallsCounting(node *CallNode) int {
+	if node == nil || node.inFocus || len(node.Children) == 0 {
+		return 0
 	}
 
+	collapsed := 0
 	var trivial []*CallNode
-	var significant []*CallNode
-
 	for _, child := range node.Children {
 		if isTrivialSubtree(child) {
 			trivial = append(trivial, child)
 		} else {
-			significant = append(significant, child)
-			collapseTrivialCalls(child) // recurse on significant children
+			collapsed += collapseTrivialCallsCounting(child)
 		}
 	}
 
-	// Only collapse if there are more than 5 trivial calls
-	if len(trivial) > 5 {
-		var totalDuration float64
-		var totalCount int
-		seen := map[string]bool{}
-		var uniqueNames []string
-
-		for _, t := range trivial {
-			totalDuration += t.DurationMs
-			count := t.CallCount
-			if count == 0 {
-				count = 1
-			}
-			totalCount += count
-
-			collectTrivialNames(t, seen, &uniqueNames)
-		}
-
-		summary := &CallNode{
-			FunctionName:   fmt.Sprintf("[%d trivial calls collapsed]", totalCount),
-			CollapsedCalls: uniqueNames,
-			CallCount:      totalCount,
-			DurationMs:     totalDuration,
-		}
-		node.Children = append(significant, summary)
-	} else {
-		// Few trivial calls, keep them as-is
-		node.Children = append(significant, trivial...)
+	if len(trivial) <= 5 {
+		return collapsed
 	}
+
+	var totalDuration float64
+	var totalCount int
+	seen := map[string]bool{}
+	var uniqueNames []string
+	for _, t := range trivial {
+		totalDuration += t.DurationMs
+		count := t.CallCount
+		if count == 0 {
+			count = 1
+		}
+		totalCount += count
+		collectTrivialNames(t, seen, &uniqueNames)
+	}
+	summary := &CallNode{
+		FunctionName:   fmt.Sprintf("[%d trivial calls collapsed]", totalCount),
+		CollapsedCalls: uniqueNames,
+		CallCount:      totalCount,
+		DurationMs:     totalDuration,
+	}
+
+	isTrivial := map[*CallNode]bool{}
+	for _, t := range trivial {
+		isTrivial[t] = true
+	}
+	children := make([]*CallNode, 0, len(node.Children)-len(trivial)+1)
+	placed := false
+	for _, child := range node.Children {
+		if !isTrivial[child] {
+			children = append(children, child)
+			continue
+		}
+		if !placed {
+			children = append(children, summary)
+			placed = true
+		}
+	}
+	node.Children = children
+	return collapsed + totalCount
 }
 
 // isTrivialMethod returns true if the node itself looks trivial: a short
 // accessor/hydrator/constructor under 1ms. Does not look at children.
 func isTrivialMethod(node *CallNode) bool {
-	if node.DurationMs > 1.0 {
+	if node.External || node.inFocus || node.DurationMs > 1.0 {
 		return false
 	}
 	method := node.MethodName
@@ -608,74 +671,73 @@ func collectTrivialNames(node *CallNode, seen map[string]bool, uniqueNames *[]st
 // "Structurally identical" means same FunctionName and same recursive child structure;
 // params, return values, and durations are ignored.
 func collapseRepetitiveSubtrees(node *CallNode) {
-	if node == nil || len(node.Children) == 0 {
-		return
+	collapseRepetitiveSubtreesCounting(node)
+}
+
+func collapseRepetitiveSubtreesCounting(node *CallNode) int {
+	if node == nil || node.inFocus || len(node.Children) == 0 {
+		return 0
 	}
 
-	// Recurse depth-first so children are already collapsed
+	collapsed := 0
 	for _, child := range node.Children {
-		collapseRepetitiveSubtrees(child)
+		collapsed += collapseRepetitiveSubtreesCounting(child)
 	}
 
 	if len(node.Children) < 3 {
-		return
+		return collapsed
 	}
 
-	// Group all children by structural signature
-	type sigGroup struct {
-		nodes []*CallNode
-	}
-	groups := map[string]*sigGroup{}
-	sigOrder := make([]string, 0)
-
+	groups := map[string][]*CallNode{}
 	for _, child := range node.Children {
+		if child.inFocus {
+			continue
+		}
 		sig := subtreeSignature(child)
-		if g, ok := groups[sig]; ok {
-			g.nodes = append(g.nodes, child)
-		} else {
-			groups[sig] = &sigGroup{nodes: []*CallNode{child}}
-			sigOrder = append(sigOrder, sig)
-		}
+		groups[sig] = append(groups[sig], child)
 	}
 
-	// Check if any signature repeats >2 times
-	repeatedSigs := map[string]bool{}
+	repeated := map[string]bool{}
 	for sig, g := range groups {
-		if len(g.nodes) > 2 {
-			repeatedSigs[sig] = true
+		if len(g) > 2 {
+			repeated[sig] = true
 		}
 	}
-	if len(repeatedSigs) == 0 {
-		return
+	if len(repeated) == 0 {
+		return collapsed
 	}
 
-	// Rebuild children: non-repeated stay in place, repeated replaced by first occurrence
 	seen := map[string]bool{}
 	result := make([]*CallNode, 0, len(node.Children))
-
 	for _, child := range node.Children {
+		if child.inFocus {
+			result = append(result, child)
+			continue
+		}
 		sig := subtreeSignature(child)
-		if !repeatedSigs[sig] {
+		if !repeated[sig] {
 			result = append(result, child)
 			continue
 		}
 		if seen[sig] {
-			continue // already emitted the representative
+			continue
 		}
 		seen[sig] = true
 
 		group := groups[sig]
-		representative := group.nodes[0]
+		representative := group[0]
 		var totalDuration float64
-		for _, n := range group.nodes {
+		for _, n := range group {
 			totalDuration += n.DurationMs
 		}
 		representative.DurationMs = totalDuration
-		representative.RepeatCount = len(group.nodes)
+		representative.RepeatCount = len(group)
+		collapsed += len(group) - 1
 		result = append(result, representative)
 	}
 
 	node.Children = result
+	return collapsed
 }
 
 // subtreeSignature generates a string key representing the structural shape
@@ -687,6 +749,9 @@ func subtreeSignature(node *CallNode) string {
 }
 
 func buildSignature(node *CallNode, buf *strings.Builder) {
+	if node.External {
+		buf.WriteString("⤷")
+	}
 	buf.WriteString(node.FunctionName)
 	if len(node.Children) > 0 {
 		buf.WriteByte('(')

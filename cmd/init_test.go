@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/drkilla/legacy-map/internal/overlay"
 )
 
 func TestDetectDocker(t *testing.T) {
@@ -65,86 +67,6 @@ func TestDetectDocker(t *testing.T) {
 		}
 		if file != "" {
 			t.Fatalf("expected empty file, got %q", file)
-		}
-	})
-}
-
-func TestAppendGitignore(t *testing.T) {
-	t.Run("no gitignore", func(t *testing.T) {
-		dir := t.TempDir()
-		origDir, _ := os.Getwd()
-		os.Chdir(dir)
-		defer os.Chdir(origDir)
-
-		err := appendGitignore()
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		// Should not create .gitignore
-		if _, err := os.Stat(".gitignore"); err == nil {
-			t.Fatal(".gitignore should not be created")
-		}
-	})
-
-	t.Run("gitignore exists without entry", func(t *testing.T) {
-		dir := t.TempDir()
-		origDir, _ := os.Getwd()
-		os.Chdir(dir)
-		defer os.Chdir(origDir)
-
-		os.WriteFile(".gitignore", []byte("vendor/\n"), 0644)
-
-		err := appendGitignore()
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		data, _ := os.ReadFile(".gitignore")
-		if !strings.Contains(string(data), "xdebug-traces/*.xt") {
-			t.Fatal("expected entry to be appended")
-		}
-	})
-
-	t.Run("gitignore already contains entry", func(t *testing.T) {
-		dir := t.TempDir()
-		origDir, _ := os.Getwd()
-		os.Chdir(dir)
-		defer os.Chdir(origDir)
-
-		os.WriteFile(".gitignore", []byte("vendor/\nxdebug-traces/*.xt\n"), 0644)
-
-		err := appendGitignore()
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		data, _ := os.ReadFile(".gitignore")
-		count := strings.Count(string(data), "xdebug-traces/*.xt")
-		if count != 1 {
-			t.Fatalf("expected exactly 1 entry, got %d", count)
-		}
-	})
-
-	t.Run("gitignore without trailing newline", func(t *testing.T) {
-		dir := t.TempDir()
-		origDir, _ := os.Getwd()
-		os.Chdir(dir)
-		defer os.Chdir(origDir)
-
-		os.WriteFile(".gitignore", []byte("vendor/"), 0644)
-
-		err := appendGitignore()
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		data, _ := os.ReadFile(".gitignore")
-		content := string(data)
-		if !strings.Contains(content, "vendor/\n") {
-			t.Fatal("expected original content preserved with newline")
-		}
-		if !strings.Contains(content, "xdebug-traces/*.xt") {
-			t.Fatal("expected entry to be appended")
 		}
 	})
 }
@@ -213,35 +135,39 @@ func TestRunInitSkipCheck(t *testing.T) {
 	origDir, _ := os.Getwd()
 	os.Chdir(dir)
 	defer os.Chdir(origDir)
-
-	// Create .gitignore so appendGitignore works
-	os.WriteFile(".gitignore", []byte(""), 0644)
+	t.Setenv("LEGACY_MAP_HOME", t.TempDir())
 
 	flagInitDocker = false
 	flagInitTraceDir = "/tmp/xdebug-traces"
 	flagInitService = ""
 	flagInitSkipCheck = true
 
-	err := runInit(initCmd, nil)
-	if err != nil {
+	if err := runInit(initCmd, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Verify files were created
-	if _, err := os.Stat("xdebug-trace.ini"); err != nil {
-		t.Fatal("xdebug-trace.ini not created")
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("init must not write into the project, found %v", entries)
 	}
-	if _, err := os.Stat(filepath.Join("xdebug-traces")); err != nil {
-		t.Fatal("xdebug-traces dir not created")
+	stateDir, _ := overlay.StateDirFor(dir)
+	if _, err := os.Stat(filepath.Join(stateDir, overlay.ININame)); err != nil {
+		t.Fatalf("xdebug ini not written to the state dir: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(stateDir, "traces")); err != nil {
+		t.Fatalf("trace dir not created in the state dir: %v", err)
+	}
+}
 
-	// Verify ini content
-	data, _ := os.ReadFile("xdebug-trace.ini")
-	content := string(data)
-	if !strings.Contains(content, "xdebug.mode=trace") {
-		t.Fatal("expected xdebug.mode=trace in ini")
+func TestXdebugINITemplate_UsesXdebug3Settings(t *testing.T) {
+	ini := renderXdebugINI("/tmp/xdebug-traces")
+	if !strings.Contains(ini, "\nxdebug.output_dir=/tmp/xdebug-traces\n") {
+		t.Fatalf("expected xdebug.output_dir, got:\n%s", ini)
 	}
-	if !strings.Contains(content, "xdebug.trace_format=1") {
-		t.Fatal("expected trace_format=1 in ini")
+	if strings.Contains(ini, "trace_output_dir") {
+		t.Fatalf("xdebug.trace_output_dir is ignored by XDebug 3, got:\n%s", ini)
+	}
+	if !strings.Contains(ini, "\nxdebug.trace_output_name=trace.%c.%R.%u\n") {
+		t.Fatalf("expected a per-request unique trace_output_name containing %%R, got:\n%s", ini)
 	}
 }

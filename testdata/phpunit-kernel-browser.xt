@@ -1,0 +1,41 @@
+Version: 3.5.3
+File format: 4
+TRACE START [2026-09-28 11:00:00.000000]
+1	1	0	0.000200	400064	{main}	1		/app/vendor/phpunit/phpunit/phpunit	0	0
+2	2	0	0.000300	400128	PHPUnit\TextUI\Application->run	1		/app/vendor/phpunit/phpunit/phpunit	104	1	[...]
+3	3	0	0.000400	400192	PHPUnit\TextUI\TestRunner->run	1		/app/vendor/phpunit/phpunit/src/TextUI/Application.php	212	1	class PHPUnit\TextUI\Configuration\Configuration { ... }
+4	4	0	0.000500	400256	PHPUnit\Framework\TestSuite->run	1		/app/vendor/phpunit/phpunit/src/TextUI/TestRunner.php	64	0
+5	5	0	0.000600	400320	PHPUnit\Framework\TestCase->run	1		/app/vendor/phpunit/phpunit/src/Framework/TestSuite.php	369	0
+6	6	0	0.000700	400384	PHPUnit\Framework\TestCase->runBare	1		/app/vendor/phpunit/phpunit/src/Framework/TestRunner/TestRunner.php	88	0
+7	7	0	0.000800	400448	PHPUnit\Framework\TestCase->runTest	1		/app/vendor/phpunit/phpunit/src/Framework/TestCase.php	500	0
+8	8	0	0.000900	400512	App\Tests\Functional\DeleteOrderItemFromCartTest->testDeletingAnItemRecomputesPaymentState	1		/app/vendor/phpunit/phpunit/src/Framework/TestCase.php	1200	0
+9	9	0	0.001000	400576	Symfony\Bundle\FrameworkBundle\KernelBrowser->request	1		/app/tests/Functional/DeleteOrderItemFromCartTest.php	16	2	'DELETE'	'/cart/7/items/2'
+10	10	0	0.001100	400640	App\Controller\CartController->deleteItem	1		/app/vendor/symfony/http-kernel/HttpKernel.php	181	2	7	2
+10	10	1	0.001200	400640
+10	10	R			class Symfony\Component\HttpFoundation\JsonResponse { ... }
+9	9	1	0.001300	400640
+9	9	R			class Symfony\Component\DomCrawler\Crawler { ... }
+9	11	0	0.001400	400704	PHPUnit\Framework\Assert::assertSame	1		/app/tests/Functional/DeleteOrderItemFromCartTest.php	20	2	15660	15660
+10	12	0	0.001500	400768	PHPUnit\Framework\Assert::assertThat	1		/app/vendor/phpunit/phpunit/src/Framework/Assert.php	2200	0
+10	12	1	0.001600	400768
+10	12	R			NULL
+9	11	1	0.001700	400768
+9	11	R			NULL
+8	8	1	0.001800	400768
+8	8	R			NULL
+7	7	1	0.001900	400768
+7	7	R			NULL
+6	6	1	0.002000	400768
+6	6	R			NULL
+5	5	1	0.002100	400768
+5	5	R			NULL
+4	4	1	0.002200	400768
+4	4	R			NULL
+3	3	1	0.002300	400768
+3	3	R			NULL
+2	2	1	0.002400	400768
+2	2	R			0
+1	1	1	0.002500	400768
+			0.002600	400768
+TRACE END   [2026-09-28 11:00:00.010000]
+

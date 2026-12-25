@@ -1,0 +1,40 @@
+name: legacy-map-e2e
+
+x-php: &php
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+    args:
+      XDEBUG_FROM: ${XDEBUG_FROM:-pecl}
+  image: legacy-map-e2e-php:${XDEBUG_FROM:-pecl}
+  volumes:
+    - ./app:/app
+    - ./docker/ini/${XDEBUG_INI:-trigger.ini}:/usr/local/etc/php/conf.d/99-xdebug-e2e.ini:ro
+
+services:
+  classic:
+    <<: *php
+    environment:
+      SERVER_NAME: ":80"
+      APP_ENV: dev
+    ports:
+      - "${CLASSIC_PORT:-8081}:80"
+    volumes:
+      - ./app:/app
+      - ./docker/ini/${XDEBUG_INI:-trigger.ini}:/usr/local/etc/php/conf.d/99-xdebug-e2e.ini:ro
+      - ${TRACE_ROOT:-./traces}/classic:/tmp/xdebug-traces
+      - ${TRACE_ROOT:-./traces}/classic-log:/tmp/xdebug-log
+
+  worker:
+    <<: *php
+    environment:
+      SERVER_NAME: ":80"
+      APP_ENV: dev
+      FRANKENPHP_CONFIG: "worker ./public/index.php 1"
+    ports:
+      - "${WORKER_PORT:-8082}:80"
+    volumes:
+      - ./app:/app
+      - ./docker/ini/${XDEBUG_INI:-trigger.ini}:/usr/local/etc/php/conf.d/99-xdebug-e2e.ini:ro
+      - ${TRACE_ROOT:-./traces}/worker:/tmp/xdebug-traces
+      - ${TRACE_ROOT:-./traces}/worker-log:/tmp/xdebug-log

@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/drkilla/legacy-map/internal/parser"
@@ -177,6 +178,19 @@ func TestIsExcluded_NewDefaultNamespaces(t *testing.T) {
 	} {
 		if !cfg.IsExcluded(fn) {
 			t.Errorf("%q should be excluded by default", fn)
+		}
+	}
+}
+
+func TestPresetExcludes_PHPUnitAndLists(t *testing.T) {
+	got, err := PresetExcludes("symfony,phpunit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(got, " ")
+	for _, want := range []string{`PHPUnit\`, `SebastianBergmann\`, `TheSeer\`, `PharIo\`} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("phpunit preset misses %s: %v", want, got)
 		}
 	}
 }

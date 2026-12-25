@@ -1,0 +1,16 @@
+{
+    "name": "fixture/sylius-standin",
+    "description": "Minimal stand-in reproducing the namespace and call shape of Sylius order processors",
+    "type": "library",
+    "version": "1.0.0",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.2",
+        "doctrine/collections": "^2.2"
+    },
+    "autoload": {
+        "psr-4": {
+            "Sylius\\Component\\": "src/"
+        }
+    }
+}
